@@ -2,6 +2,15 @@ import { readdir, readFile } from 'node:fs/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import ts from 'typescript';
+// Hosted Sofie bridge actions authenticate by signed envelope inside the handler and are
+// invoked without a Clerk identity, so the identity-requiring Mission action wrapper would
+// reject them. They never read Mission rows directly; every database read goes through
+// internal functions that use the Mission boundary. Keep this list exact and reviewed.
+const signedEnvelopeActions=new Set([
+  'convex/sofieConfirmations.ts:action',
+  'convex/sofieExecutionPermits.ts:action',
+  'convex/sofieFactoryResults.ts:action',
+]);
 test('all public Convex builders use the canonical Mission boundary', async () => {
   async function walk(dir) {
     const result=[];
@@ -26,7 +35,7 @@ test('all public Convex builders use the canonical Mission boundary', async () =
       for(const entry of bindings?.elements??[]) {
         if(entry.isTypeOnly) continue;
         const name=(entry.propertyName??entry.name).text;
-        assert.ok(!['query','mutation','action','queryGeneric','mutationGeneric','actionGeneric'].includes(name),`Raw public builder ${path}:${name}`);
+        assert.ok(signedEnvelopeActions.has(`${path}:${name}`)||!['query','mutation','action','queryGeneric','mutationGeneric','actionGeneric'].includes(name),`Raw public builder ${path}:${name}`);
       }
     }
     if((await readFile(path,'utf8')).includes('missionScopedFunctions')) covered++;

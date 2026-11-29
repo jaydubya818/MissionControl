@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { makeFunctionReference } from "convex/server";
-import { action, internalAction, internalMutation, internalQuery, mutation, query } from "../_generated/server";
+import { action, internalAction, internalMutation, internalQuery, mutation, query } from "../lib/missionScopedFunctions";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { api } from "../_generated/api";
@@ -287,13 +287,13 @@ export const processDeliveryAtomic = internalMutation({
     };
     validateMissionDraftInput(draft);
     const missionId = await ctx.db.insert("missions", {
-      ...draft, tenantId: project.tenantId, projectId: project._id, owner: owner.name, requestedByOperatorId: policy.authorizedBy,
+      ...draft, tenantId: project.tenantId, projectId: project._id, owner: owner.name, ownerOperatorId: owner.operatorId, requestedByOperatorId: policy.authorizedBy,
       idempotencyKey: `intake:${delivery._id}`, state: "DRAFT", executionPolicy: "SERIAL_MUTATIONS", executionEnvironment: "POLICY_SELECTED",
       correctiveIterations: 0, spentUsd: 0, createdAt: now, updatedAt: now,
       metadata: { intakeDeliveryId: delivery._id, intakePolicyId: policy._id, intakePolicyVersion: policy.version, sourceReleaseId: sourceRelease?._id, priorMissionId: priorMission?._id },
     });
     await ctx.db.insert("missionAssignments", {
-      tenantId: project.tenantId!, projectId: project._id, missionId, memberId: policy.ownerMemberId, teamId: policy.owningTeamId,
+      tenantId: project.tenantId!, projectId: project._id, missionId, memberId: policy.ownerMemberId, operatorId: owner.operatorId, teamId: policy.owningTeamId,
       role: "OWNER", activeFrom: now, active: true, createdAt: now, updatedAt: now, createdBy: policy.authorizedBy, updatedBy: policy.authorizedBy,
     });
     await ctx.db.insert("missionEvents", {

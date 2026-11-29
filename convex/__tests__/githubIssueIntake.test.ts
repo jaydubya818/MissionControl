@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getFunctionName } from "convex/server";
 import * as github from "../github";

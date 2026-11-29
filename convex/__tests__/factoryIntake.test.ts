@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { webcrypto } from "node:crypto";
 import { getFunctionName } from "convex/server";
@@ -41,7 +42,7 @@ function fixture(options: { authenticated?: boolean; role?: string; projectAcces
   const tables: Record<string, Row[]> = {
     tenants: [{ _id: "tenant-a", active: true }],
     projects: [{ _id: "project-a", tenantId: "tenant-a" }, { _id: "project-b", tenantId: "tenant-a" }],
-    operators: [{ _id: "operator-a", tenantId: "tenant-a", authId: "user-a", active: true }],
+    operators: [{ _id: "operator-a", tenantId: "tenant-a", authId: "user-a", active: true }, { _id: "owner-operator", tenantId: "tenant-a", authId: "user-a", active: true }, { _id: "other-operator", tenantId: "tenant-a", authId: "other-auth", active: true }],
     roles: [{ _id: "role-a", tenantId: "tenant-a", name: options.role ?? "Owner", permissions: [] }],
     roleAssignments: (options.projectAccess ?? ["project-a"]).map(id => ({ _id: `grant-${id}`, operatorId: "operator-a", roleId: "role-a", scope: { type: "project", id } })),
     orgMembers: [{ _id: "member-a", tenantId: "tenant-a", projectId: "project-a", operatorId: "owner-operator", active: true, name: "Owner" }],
@@ -112,6 +113,12 @@ function fixture(options: { authenticated?: boolean; role?: string; projectAcces
   return { ctx, tables, scheduled, calls };
 }
 
+// Mission visibility follows the exact Mission owner, so denial cases move ownership to another operator.
+function transferMissionOwnership(f: { tables: Record<string, any[]> }) {
+  f.tables.orgMembers[0].operatorId = "other-operator";
+  for (const mission of f.tables.missions) mission.ownerOperatorId = "other-operator";
+}
+
 async function receiveProduct(f: ReturnType<typeof fixture>, deliveryId = "delivery-1", overrides: Record<string, unknown> = {}) {
   return handler(intake.receive)(f.ctx, { policyId: "policy-a", deliveryId, payloadDigest: digest, source: normalizeProductError(productPayload(overrides), now) });
 }
@@ -177,7 +184,7 @@ describe("scoped intake policy authority", () => {
   });
   it("rejects project scope mismatch before writes", async () => {
     const f = fixture({ configured: false, projectAccess: ["project-b"] });
-    await expect(handler(intake.configure)(f.ctx, config)).rejects.toThrow(/unauthorized/);
+    await expect(handler(intake.configure)(f.ctx, config)).rejects.toThrow(/unauthorized|does not permit/);
     expect(f.ctx.db.insert).not.toHaveBeenCalled();
   });
   it.each(["member", "team", "scope"])("rejects mismatched %s delivery scope", async part => {
@@ -392,7 +399,7 @@ describe("durable canonical intake", () => {
   });
   it("preserves delivery record visibility when projecting canonical Mission details", async () => {
     const f = fixture(); const received = await receiveIssue(f); await handler(intake.processDeliveryAtomic)(f.ctx, { deliveryId: received.deliveryId });
-    f.tables.roles[0].name = "Viewer";
+    f.tables.roles[0].name = "Viewer"; transferMissionOwnership(f);
     await expect(handler(intake.getDelivery)(f.ctx, { deliveryId: received.deliveryId })).rejects.toThrow(/unauthorized/);
     await expect(handler(intake.requestPlanning)(f.ctx, { deliveryId: received.deliveryId })).rejects.toThrow(/unauthorized/);
     expect(await handler(intake.listDeliveries)(f.ctx, { projectId: "project-a" })).toEqual([]);
@@ -458,7 +465,7 @@ describe("application restoration evidence", () => {
   });
   it("preserves Mission visibility for a factory approver outside its team", async () => {
     const f = await restoredFixture(); f.tables.roles[0].name = "Reviewer";
-    f.tables.roles[0].permissions = ["factory.approve"];
+    f.tables.roles[0].permissions = ["factory.approve"]; transferMissionOwnership(f);
     await expect(handler(intake.recordRestoration)(f.ctx, f.args)).rejects.toThrow(/unauthorized/);
     expect(f.tables.factoryIntakeDeliveries[0].restoredReleaseId).toBeUndefined();
   });

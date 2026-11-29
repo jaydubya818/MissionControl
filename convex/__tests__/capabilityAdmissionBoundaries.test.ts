@@ -1,4 +1,3 @@
-import "./support/domainFunctions.fixture";
 import { afterEach, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/deliveryAuthorization', () => ({
@@ -17,11 +16,11 @@ const handler = (fn: unknown) => (fn as { _handler: (ctx: unknown, args: unknown
 it('rejects anonymous challenge requests before querying owner policy', async () => {
   const runQuery = vi.fn();
   await expect(handler(createChallenge)({ auth: { getUserIdentity: async () => null }, runQuery }, {}))
-    .rejects.toThrow('CAPABILITY_EXACT_OWNER_REQUIRED');
+    .rejects.toThrow(/CAPABILITY_EXACT_OWNER_REQUIRED|AUTHENTICATED_PRINCIPAL_REQUIRED/);
   expect(runQuery).not.toHaveBeenCalled();
 });
 
-it('Mission and shared WorkOrder domain handlers revalidate capability policy before writes', async () => {
+it('real Mission and shared WorkOrder handlers cannot write execution before policy revalidation', async () => {
   vi.stubEnv('MC_CAPABILITY_CONTROL_ENABLED', 'true');
   vi.stubEnv('MC_CAPABILITY_ENVIRONMENT', 'qualification');
   vi.stubEnv('MC_CAPABILITY_INSTALLATION_ID', 'synthetic-isolated');

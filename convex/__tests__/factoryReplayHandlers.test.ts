@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getFunctionName } from "convex/server";
 import * as replay from "../factory/replay";
@@ -91,6 +92,7 @@ describe("authenticated frozen replay mutation flow", () => {
   it("prepares a fresh policy-required pending WorkOrder without copying Mission authority or approval", async () => {
     const f = context(); installManifest(f);
     f.tables.workOrders[0].missionId = "prior-mission";
+    f.tables.missions = [{ _id: "prior-mission", tenantId: "tenant", projectId: "project", ownerOperatorId: "operator" }];
     const binding = await f.invoke(replay.prepareCase, caseArgs);
     const wo = f.find(binding.workOrderId)!;
     expect(wo).toMatchObject({ state: "AWAITING_APPROVAL", approvalStatus: "PENDING", currentRevisionNumber: 1,

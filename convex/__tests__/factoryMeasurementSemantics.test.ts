@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getExperimentReview } from "../factory/learning";
 import { recordMeasurement } from "../factory/metaLoop";

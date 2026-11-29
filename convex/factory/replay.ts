@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import { verificationContractDigest } from "@mission-control/workflow-engine/verification-identity";
-import { action, mutation, query, type MutationCtx, type QueryCtx } from "../_generated/server";
+import { action, mutation, query } from "../lib/missionScopedFunctions";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { api } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import { COMPANY_PERMISSIONS, FACTORY_PERMISSIONS,
