@@ -1,6 +1,6 @@
 'use node';
 import { v } from 'convex/values';
-import { action } from './_generated/server';
+import { serviceAttemptAction as action } from './lib/missionScopedFunctions';
 import { makeFunctionReference } from 'convex/server';
 import { authenticateSofieConfirmationSubmission } from './lib/sofieConfirmationCrypto';
 import { APPROVE_CONFIRMED_PERMIT, CONFIRM_PLAN } from './lib/sofieConfirmation';

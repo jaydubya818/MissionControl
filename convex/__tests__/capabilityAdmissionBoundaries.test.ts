@@ -16,7 +16,7 @@ const handler = (fn: unknown) => (fn as { _handler: (ctx: unknown, args: unknown
 it('rejects anonymous challenge requests before querying owner policy', async () => {
   const runQuery = vi.fn();
   await expect(handler(createChallenge)({ auth: { getUserIdentity: async () => null }, runQuery }, {}))
-    .rejects.toThrow('CAPABILITY_EXACT_OWNER_REQUIRED');
+    .rejects.toThrow('AUTHENTICATED_PRINCIPAL_REQUIRED');
   expect(runQuery).not.toHaveBeenCalled();
 });
 

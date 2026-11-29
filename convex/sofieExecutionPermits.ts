@@ -3,7 +3,8 @@ import { capabilityBindings } from './capabilityPolicy';
 import { signPolicyMessage } from './lib/capabilityOrderingWire';
 import { authenticateInstalledSofieCommand } from './lib/installedSofieTransport';
 import { v } from 'convex/values';
-import { action } from './_generated/server';
+// Signed service calls and owner calls retain their existing permit-denial checks.
+import { serviceAttemptAction as action } from './lib/missionScopedFunctions';
 import { makeFunctionReference } from 'convex/server';
 import { signConfiguredPermitDocument as signed } from './lib/executionPermitCrypto';
 import { permitDenied, type PermitControlDelivery, type ExecutionPermit, type AdmissionReceipt, type OwnerEnrollment } from '../packages/shared/src/executionPermit';

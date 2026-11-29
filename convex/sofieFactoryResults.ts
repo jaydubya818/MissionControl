@@ -2,7 +2,8 @@
 import {randomBytes,randomUUID} from 'node:crypto';
 import {v} from 'convex/values';
 import {makeFunctionReference} from 'convex/server';
-import {action} from './_generated/server';
+// Retain the owner refresh route's permit-denial response.
+import {serviceAttemptAction as action} from './lib/missionScopedFunctions';
 import {installedServiceSecret} from './lib/installedSofieConnection';
 import {parseFactoryResultPins,resultSignature,verifyResultReadbackPacket,verifyInstalledFactoryResult,type ResultRequest} from './lib/installedFactoryResult';
 import {permitDenied,permitDigest,type ExecutionPermit} from '../packages/shared/src/executionPermit';
