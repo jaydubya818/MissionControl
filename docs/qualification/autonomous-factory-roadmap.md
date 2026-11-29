@@ -181,3 +181,17 @@ unqualified Homebrew binary (the gate is not weakened). Note
 `scripts/codex-factory-worker.ts` defaults to a nonexistent
 `/Applications/Codex.app/...` path; it is not on the launcher path. Follow-ups, not
 done: raise root `engines` to `>=20`; add a startup test that binds the listener.
+
+## Authentication: why sign-ins repeated, and the fix (2026-11-29)
+
+| Layer | Finding | Action |
+| --- | --- | --- |
+| Owner session (Clerk dev instance `dear-sunbird-98`, app "Mission Control") | Web **Maximum lifetime was 7 days** (Clerk default); inactivity timeout off. The setting is Dashboard-only (no API/CLI). The UI has no idle/forced sign-out logic (`apps/mission-control-ui/src/auth/clerkConvexAuth.ts` only fetches tokens). | Maximum lifetime set to **90 days** in the Clerk Dashboard (Sessions page); applies to sessions created after the change. Dev instance shows a "1 paid feature" chip: free in development, would need Pro on a production Clerk instance. |
+| UI origin | Each Vercel deploy has a unique URL; a Clerk dev-instance session is per-origin, so signing in on a deployment URL repeats on every redeploy. | Use the stable alias `https://mission-control-factory-qualification-jaydubya818.vercel.app` for owner access. |
+| Owner identity / bootstrap | `operators` row (authId = Clerk subject) is Convex data and persists across restarts and redeploys; bootstrap runs only while a tenant has no active operator with an `authId`. It repeats only when a new deployment is created. | Keep `adept-goldfish-756` as the long-lived control plane; do not create new environments for owner access. `MC_BOOTSTRAP_*` set; one sign-in creates the owner. |
+| Workers | Never use Clerk. Every command is HMAC-signed per request (`serviceCommandClient.ts`, 60s expiry, replay receipts in `serviceCommands.ts`) with the static `MISSION_CONTROL_SERVICE_ID/SECRET`: no session, nothing to renew. Revocation = remove the two variables. | None needed. |
+
+Not done / needs the owner session: the post-sign-in restart, redeploy and
+worker-restart persistence checks, and the session-expiry check (a 90-day expiry
+cannot be demonstrated; only the configured value is verified).
+Vercel deployment protection (SSO) on the qualification project is unchanged.
