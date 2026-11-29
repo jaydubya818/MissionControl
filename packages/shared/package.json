@@ -22,7 +22,7 @@
   },
   "devDependencies": {
     "typescript": "^5.3.3",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "dependencies": {
     "@noble/curves": "1.9.7",

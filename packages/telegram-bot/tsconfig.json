@@ -12,7 +12,8 @@
     "../../convex/factory/incidentControls.ts",
     "../../convex/inferenceGateway.ts",
     "../../convex/missions.ts",
-    "../../convex/sofieEnterprise.ts"
+    "../../convex/sofieEnterprise.ts",
+    "../../convex/workOrders.ts"
   ],
   "references": [
     { "path": "../shared" },

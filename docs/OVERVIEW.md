@@ -215,10 +215,11 @@ status, and event contracts used by the isolated shadow-provider path. v60 adds
 the authenticated repository code-scope update used by pinned Factory dispatch.
 v61 adds authenticated observed-cost reconciliation for terminal Fab Attempts.
 v63 adds fail-closed host recovery quarantine and signed native lifecycle acknowledgments.
+v64 adds governed factory intake, frozen replay, and explicit measurement direction.
 
 v62 combines that contract with authenticated capability challenges and ordered
 policy proofs for Mission and WorkOrder admission. Clients and the backend must
-advance together. MCP snapshots bind to SDK 1.31.0; older SDK qualification cannot
+advance together. MCP snapshots bind to SDK 1.32.2; older SDK qualification cannot
 authorize the upgraded runtime. Activation requires fresh qualification.
 
 Inference receipt v3 retains valid observed overruns and route drift with explicit

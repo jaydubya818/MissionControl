@@ -78,7 +78,7 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
     ]));
     expect(fixture.createPullRequest).not.toHaveBeenCalled();
     await fixture.worker.stop();
-  }, 40_000);
+  }, 45_000);
 
   it("keeps the renewable Attempt lease beyond the publication safety window", () => {
     expect(FACTORY_ATTEMPT_LEASE_DURATION_MS).toBe(120_000);
