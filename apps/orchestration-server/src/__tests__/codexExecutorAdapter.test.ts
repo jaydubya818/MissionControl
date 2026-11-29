@@ -10,6 +10,7 @@ import {
   CODEX_WORKSPACE_PERMISSION_PROFILE,
   CodexV1ExecutorAdapter,
   codexChildEnvironment,
+  codexHostRuntimeArtifact,
   codexNativeExecutable,
   codexOwnedProcessGroupExists,
   codexPinnedNativeDigest,
@@ -105,7 +106,7 @@ describe("CodexV1ExecutorAdapter", () => {
   it("translates an exact reasoning effort and echoes the complete frozen route in provenance", async () => {
     const repositoryRoot = await gitRepository();
     const runner = vi.fn().mockResolvedValue(completion());
-    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest);
+    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, DARWIN_ARM64);
     const exactRequest = {
       ...request,
       repositoryRoot,
@@ -158,7 +159,7 @@ describe("CodexV1ExecutorAdapter", () => {
   it("rejects an unsupported hard token cap before starting the producing process", async () => {
     const repositoryRoot = await gitRepository();
     const runner = vi.fn().mockResolvedValue(completion());
-    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest);
+    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, DARWIN_ARM64);
     try {
       const result = await executeAdapter(adapter, {
         ...request,
@@ -179,7 +180,7 @@ describe("CodexV1ExecutorAdapter", () => {
   it("emits structured events without putting diagnostics or secrets in successful metadata", async () => {
     const repositoryRoot = await gitRepository();
     const runner = vi.fn().mockResolvedValue(completion());
-    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest);
+    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, DARWIN_ARM64);
     const events: any[] = [];
     const result = await executeAdapter(adapter, {
       ...request,
@@ -203,7 +204,7 @@ describe("CodexV1ExecutorAdapter", () => {
     const runner = vi.fn(({ signal }) => new Promise((_resolve, reject) => {
       signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
     }));
-    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest);
+    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, DARWIN_ARM64);
     const prepared = await adapter.prepare({
       ...request,
       repositoryRoot,
@@ -370,7 +371,7 @@ wait
     await chmod(executable, 0o700);
 
     try {
-      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest);
+      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest, DARWIN_ARM64);
       const started = vi.fn();
       const terminated = vi.fn();
       const prepared = await adapter.prepare({
@@ -420,7 +421,7 @@ printf '%s\n' '{"type":"thread.started"}' '{"type":"turn.completed","usage":{"in
     await chmod(executable, 0o700);
 
     try {
-      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest);
+      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest, DARWIN_ARM64);
       const started = vi.fn();
       const terminated = vi.fn();
       const result = await executeAdapter(adapter, {
@@ -476,7 +477,7 @@ exit ${exitCode}
     await chmod(executable, 0o700);
 
     try {
-      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest);
+      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest, DARWIN_ARM64);
       const started = vi.fn();
       const terminated = vi.fn();
       const startedAt = Date.now();
@@ -520,7 +521,7 @@ setInterval(() => {}, 1000);
       await chmod(executable, 0o700);
       const started = vi.fn();
       const terminated = vi.fn();
-      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest);
+      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest, DARWIN_ARM64);
       const prepared = await adapter.prepare({ ...request, repositoryRoot, workingDirectory: repositoryRoot,
         timeoutMs: mode === "timeout" ? 1_000 : 15_000,
       }, { emit: () => undefined, processObserver: { started, terminated } });
@@ -585,6 +586,9 @@ async function executeAdapter(
 // recorded by the remote-sandbox image qualification. Used here only as an
 // identity that is NOT admitted for any persistent-worker host.
 const LINUX_X64_CODEX_0_146_0_NATIVE_SHA256 = "2e863156ed35ecc5253b1e2f907a9143077b9f7cb51942070c61996471ff6e04";
+const LINUX_ARM64_CODEX_0_146_0_NATIVE_SHA256 = "cb5e8cb8a333a408ce6adbe0d4fad1845c69772c2216af7c1f88c98a11460dc6";
+// Qualified exe.dev remote-sandbox image (remote-sandbox-final-blocker-qualification-v1).
+const REMOTE_IMAGE_DIGEST = "sha256:41a66f1d6f7b90618a6c58fb9a1a336ef69ab2794fc1322233e4a5d9788782b8";
 const DARWIN_ARM64 = { platform: "darwin", arch: "arm64" } as const;
 const LINUX_X64 = { platform: "linux", arch: "x64" } as const;
 const LINUX_ARM64 = { platform: "linux", arch: "arm64" } as const;
@@ -702,7 +706,56 @@ describe("Codex native runtime platform binding", () => {
     expect(harnessRuntimeArtifactDigest(linuxArtifact)).not.toBe(harnessRuntimeArtifactDigest(CODEX_V1_RUNTIME_ARTIFACT));
     const runner = vi.fn().mockResolvedValue(completion());
     const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, async () => LINUX_X64_CODEX_0_146_0_NATIVE_SHA256, LINUX_X64);
+    // The host's own binary matches its identity but is not admitted for local execution.
+    expect(adapter.capabilities().runtimeArtifact).toEqual(linuxArtifact);
     await expect(adapter.prepare(request, { emit: () => undefined })).rejects.toThrow(/frozen runtime-artifact identity/);
+    // Mac evidence on a Linux host is refused too.
+    const reused = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, LINUX_X64);
+    await expect(reused.prepare(request, { emit: () => undefined })).rejects.toThrow(/frozen runtime-artifact identity/);
     expect(runner).not.toHaveBeenCalled();
+  });
+
+  it("advertises the runtime identity of its own platform, never the darwin identity elsewhere", () => {
+    const advertised = (target: { platform: string; arch: string }) =>
+      new CodexV1ExecutorAdapter("/tmp/codex", vi.fn() as any, undefined, target).capabilities().runtimeArtifact;
+    expect(advertised(DARWIN_ARM64)).toEqual(CODEX_V1_RUNTIME_ARTIFACT);
+    expect(advertised(LINUX_X64)).toEqual({ ...CODEX_V1_RUNTIME_ARTIFACT, executableSha256: LINUX_X64_CODEX_0_146_0_NATIVE_SHA256 });
+    expect(advertised(LINUX_ARM64)).toEqual({ ...CODEX_V1_RUNTIME_ARTIFACT, executableSha256: LINUX_ARM64_CODEX_0_146_0_NATIVE_SHA256 });
+    for (const target of [LINUX_X64, LINUX_ARM64]) {
+      expect(harnessRuntimeArtifactDigest(advertised(target))).not.toBe(harnessRuntimeArtifactDigest(CODEX_V1_RUNTIME_ARTIFACT));
+    }
+    expect(() => advertised(DARWIN_X64)).toThrow(/no codex\/v1 runtime identity for darwin-x64/);
+    for (const [version, pins] of Object.entries(CODEX_PINNED_NATIVE_DIGESTS)) {
+      for (const [platformKey, digest] of Object.entries(pins)) {
+        const [platform, arch] = platformKey.split("-");
+        expect(codexHostRuntimeArtifact({ platform, arch }, version).executableSha256).toBe(digest);
+      }
+    }
+  });
+
+  it("runs remote-only without a local runtime and refuses local execution", async () => {
+    const runner = vi.fn().mockResolvedValue(completion());
+    const resolver = vi.fn(async () => LINUX_X64_CODEX_0_146_0_NATIVE_SHA256);
+    const adapter = new CodexV1ExecutorAdapter("codex", runner as any, resolver, LINUX_X64, { remoteOnlyImageDigest: REMOTE_IMAGE_DIGEST });
+    const capabilities = adapter.capabilities();
+    expect(capabilities.executionBackends).toEqual(["remote-sandbox"]);
+    expect(capabilities.runtimeArtifact).toEqual({
+      schemaVersion: "harness-runtime-artifact/v1",
+      kind: "CONTAINER_IMAGE",
+      name: "codex-image",
+      version: "0.146.0",
+      executableSha256: null,
+      imageDigest: REMOTE_IMAGE_DIGEST,
+    });
+    await expect(adapter.prepare(request, { emit: () => undefined })).rejects.toThrow(/remote-only/);
+    expect(resolver).not.toHaveBeenCalled();
+    expect(runner).not.toHaveBeenCalled();
+    expect(adapter.createRemoteInvocation(request,
+      { repositoryRoot: "/var/lib/mission-control/attempt/repository", resultPath: "/var/lib/mission-control/attempt/executor-result.json" }).command)
+      .toBe("codex");
+    for (const invalid of ["", "sha256:abc", `sha256:${"A".repeat(64)}`, "a".repeat(64)]) {
+      expect(() => new CodexV1ExecutorAdapter("codex", undefined, undefined, LINUX_X64, { remoteOnlyImageDigest: invalid }))
+        .toThrow(/remote-only image digest/);
+    }
   });
 });

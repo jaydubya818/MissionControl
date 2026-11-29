@@ -14,6 +14,7 @@ import type {
   HarnessExecutionContext,
   HarnessExecutorAdapter,
   HarnessNormalizedResult,
+  HarnessRuntimeArtifactIdentity,
 } from "@mission-control/workflow-engine";
 import {
   GENERIC_HARNESS_CONTRACT_VERSION,
@@ -117,10 +118,51 @@ const CODEX_NATIVE_PACKAGES: Readonly<Record<string, readonly [string, string]>>
   "linux-arm64": ["codex-linux-arm64", "aarch64-unknown-linux-musl"],
 });
 
-export function codexPinnedNativeDigest(version: string, target: CodexHostTarget): string | undefined {
-  const byPlatform = Object.hasOwn(CODEX_PINNED_NATIVE_DIGESTS, version) ? CODEX_PINNED_NATIVE_DIGESTS[version] : undefined;
+/** Native digests of provenance-verified @openai/codex release artifacts, used
+ * only as each platform's runtime identity. Being listed here admits nothing:
+ * local execution requires CODEX_PINNED_NATIVE_DIGESTS. Derivation:
+ * docs/qualification/cloud-worker-qualification-requirements.md, section 3. */
+const CODEX_PLATFORM_NATIVE_DIGESTS: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
+  "0.146.0": Object.freeze({
+    "darwin-arm64": "ae1d3ffe6d48aec6a4dc3f50e7eb8e0d11962485a6a9406c5a7012139383da02",
+    "linux-x64": "2e863156ed35ecc5253b1e2f907a9143077b9f7cb51942070c61996471ff6e04",
+    "linux-arm64": "cb5e8cb8a333a408ce6adbe0d4fad1845c69772c2216af7c1f88c98a11460dc6",
+  }),
+});
+
+function digestFor(table: Readonly<Record<string, Readonly<Record<string, string>>>>, version: string, target: CodexHostTarget) {
+  const byPlatform = Object.hasOwn(table, version) ? table[version] : undefined;
   const key = `${target.platform}-${target.arch}`;
   return byPlatform && Object.hasOwn(byPlatform, key) ? byPlatform[key] : undefined;
+}
+
+export function codexPinnedNativeDigest(version: string, target: CodexHostTarget): string | undefined {
+  return digestFor(CODEX_PINNED_NATIVE_DIGESTS, version, target);
+}
+
+/** The runtime identity this host's Codex executable has. Never another
+ * platform's identity; a platform without a verified artifact has none. */
+export function codexHostRuntimeArtifact(target: CodexHostTarget, version = CODEX_EVALUATED_CLI_VERSION): HarnessRuntimeArtifactIdentity {
+  const executableSha256 = digestFor(CODEX_PLATFORM_NATIVE_DIGESTS, version, target);
+  if (!executableSha256) {
+    throw new Error(`There is no codex/v1 runtime identity for ${target.platform}-${target.arch} (Codex ${version}).`);
+  }
+  return { ...CODEX_V1_RUNTIME_ARTIFACT, version, executableSha256 };
+}
+
+/** Remote-only adapters execute solely inside the admitted sandbox image and
+ * never run Codex on the worker host. */
+export interface CodexExecutionMode { remoteOnlyImageDigest?: string }
+
+function codexRemoteRuntimeArtifact(imageDigest: string): HarnessRuntimeArtifactIdentity {
+  return {
+    schemaVersion: "harness-runtime-artifact/v1",
+    kind: "CONTAINER_IMAGE",
+    name: "codex-image",
+    version: CODEX_EVALUATED_CLI_VERSION,
+    executableSha256: null,
+    imageDigest,
+  };
 }
 const REMOTE_OPENROUTER_CONFIG_OVERRIDES = [
   'model_provider="mission-control-openrouter"',
@@ -153,9 +195,15 @@ export class CodexV1ExecutorAdapter implements HarnessExecutorAdapter<CodexPrepa
     private readonly runner: ProcessRunner = runCodexProcess,
     private readonly resolveExecutableDigest: ExecutableDigestResolver = executableDigest,
     private readonly host: CodexHostTarget = CURRENT_HOST,
-  ) {}
+    private readonly mode: CodexExecutionMode = {},
+  ) {
+    if (mode.remoteOnlyImageDigest !== undefined && !/^sha256:[a-f0-9]{64}$/.test(mode.remoteOnlyImageDigest)) {
+      throw new Error("Codex remote-only image digest must be a lowercase sha256 digest.");
+    }
+  }
 
   capabilities(): ExecutorCapabilities {
+    const remoteOnlyImage = this.mode.remoteOnlyImageDigest;
     return {
       contractVersion: GENERIC_HARNESS_CONTRACT_VERSION,
       adapter: "codex",
@@ -163,8 +211,8 @@ export class CodexV1ExecutorAdapter implements HarnessExecutorAdapter<CodexPrepa
       displayName: "Codex CLI",
       provider: "openai",
       capabilityManifest: CODEX_V1_HARNESS_MANIFEST,
-      runtimeArtifact: CODEX_V1_RUNTIME_ARTIFACT,
-      executionBackends: ["persistent-worker", "remote-sandbox"],
+      runtimeArtifact: remoteOnlyImage ? codexRemoteRuntimeArtifact(remoteOnlyImage) : codexHostRuntimeArtifact(this.host),
+      executionBackends: remoteOnlyImage ? ["remote-sandbox"] : ["persistent-worker", "remote-sandbox"],
       authority: NO_HARNESS_AUTHORITY,
       supportsCancel: true,
       supportsResume: false,
@@ -235,8 +283,15 @@ export class CodexV1ExecutorAdapter implements HarnessExecutorAdapter<CodexPrepa
     request: ExecutorRequest,
     context: HarnessExecutionContext,
   ): Promise<CodexPreparedExecution> {
+    if (this.mode.remoteOnlyImageDigest) {
+      throw new Error("Codex is configured remote-only; local execution on the worker host is refused.");
+    }
+    // Local execution requires this host's own admitted pin; another platform's
+    // evaluation (or an unadmitted platform's own binary) never satisfies it.
+    const admittedSha256 = codexPinnedNativeDigest(CODEX_EVALUATED_CLI_VERSION, this.host);
     const executableSha256 = await this.resolveExecutableDigest(this.executable, this.host);
-    if (executableSha256 !== CODEX_V1_RUNTIME_ARTIFACT.executableSha256) {
+    if (!admittedSha256 || executableSha256 !== admittedSha256
+      || executableSha256 !== codexHostRuntimeArtifact(this.host).executableSha256) {
       throw new Error("Codex executable does not match the frozen runtime-artifact identity.");
     }
     const outputDirectory = await mkdtemp(path.join(tmpdir(), "mc-codex-v1-"));
@@ -417,8 +472,8 @@ export class CodexV1ExecutorAdapter implements HarnessExecutorAdapter<CodexPrepa
         capabilityManifestSha256: harnessCapabilityManifestDigest(CODEX_V1_HARNESS_MANIFEST),
         effectiveConfigSha256: CODEX_V1_HARNESS_MANIFEST.effectiveConfigSha256,
         executableSha256: handle.prepared.executableSha256,
-        runtimeArtifact: CODEX_V1_RUNTIME_ARTIFACT,
-        runtimeArtifactDigest: harnessRuntimeArtifactDigest(CODEX_V1_RUNTIME_ARTIFACT),
+        runtimeArtifact: codexHostRuntimeArtifact(this.host),
+        runtimeArtifactDigest: harnessRuntimeArtifactDigest(codexHostRuntimeArtifact(this.host)),
         imageDigest: null,
         requestSha256: handle.prepared.requestSha256,
         providerMetadata: boundedProviderMetadata({
