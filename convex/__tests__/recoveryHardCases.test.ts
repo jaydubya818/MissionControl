@@ -5,7 +5,9 @@ import { claim, complete, deny, renewFactoryAttempt } from "../serviceCommands";
 import { renewInternal, reportInternal, resolveScope } from "../factory/attempts";
 import {
   evaluateAttemptClaim,
+  expiredFactoryLeaseIdIsReplay,
   factoryAttemptRequiresReplacementOnClaim,
+  factoryLeaseHasExecutionEvidence,
 } from "../lib/factoryAttempt";
 import { canonicalServiceCommand } from "../lib/serviceCommandAuth";
 
@@ -293,17 +295,6 @@ describe("Attempt claim decisions after crash or terminal state", () => {
       .toEqual({ ok: false, reason: "attempt-not-claimable" });
   });
 
-  // KNOWN GAP (Workstream D lead 2, not fixed: changes MC claim authority).
-  // A worker whose claim response was lost cannot resume the lease MC already
-  // committed to it, even with the identical lease ID and worker session; the
-  // Attempt then closes as LOST at expiry although no executor started.
-  it.fails("lets the same worker session resume its own committed lease after a lost claim response", () => {
-    const worker = { workerId: "worker-1", sessionId: "session-1", generation: 1 };
-    const lease = { leaseId: "lease-a", ownerId: SERVICE_ID, workerId: "worker-1", workerSessionId: "session-1",
-      workerGeneration: 1, claimedAt: now - 1_000, heartbeatAt: now - 1_000, expiresAt: now + LEASE_MS };
-    expect(evaluateAttemptClaim({ status: "RUNNING", lease, leaseId: "lease-a", ownerId: SERVICE_ID, worker,
-      leaseDurationMs: LEASE_MS, now }).ok).toBe(true);
-  });
 
   it("does not hand a crashed worker's expired execution to a new claimant; it requires a replacement Attempt", () => {
     const lease = { leaseId: "lease-a", ownerId: SERVICE_ID, claimedAt: now - 200_000, heartbeatAt: now - 200_000, expiresAt: now - 1 };
@@ -311,5 +302,84 @@ describe("Attempt claim decisions after crash or terminal state", () => {
     expect(factoryAttemptRequiresReplacementOnClaim({ status: "RUNNING", lease: { ...lease, expiresAt: now + 1 }, now })).toBe(false);
     expect(evaluateAttemptClaim({ status: "RUNNING", lease: { ...lease, expiresAt: now + 1 }, leaseId: "lease-new",
       ownerId: SERVICE_ID, leaseDurationMs: LEASE_MS, now })).toEqual({ ok: false, reason: "attempt-already-leased" });
+  });
+});
+
+// D-5, owner-approved 2026-11-29: a worker may reclaim its own Attempt after a
+// lost claim response, only while nothing ran and the original lease is live.
+describe("own-lease reclaim after a lost claim response", () => {
+  const now = 1_900_000_000_000;
+  const worker = { workerId: "worker-1", sessionId: "session-1", generation: 1 };
+  const lease = { leaseId: "lease-a", ownerId: SERVICE_ID, workerId: "worker-1", workerSessionId: "session-1",
+    workerGeneration: 1, claimedAt: now - 1_000, heartbeatAt: now - 1_000, expiresAt: now + LEASE_MS - 1_000 };
+  const retry = { status: "RUNNING", lease, leaseId: "lease-a", ownerId: SERVICE_ID, worker,
+    leaseDurationMs: LEASE_MS, now, executionEvidence: false };
+
+  it("returns the identical committed lease, never a new or extended one", () => {
+    expect(evaluateAttemptClaim(retry)).toEqual({ ok: true, reclaimed: false, resumed: true, lease });
+  });
+
+  it("is idempotent: a replayed reclaim returns the same lease again", () => {
+    const first = evaluateAttemptClaim(retry);
+    const second = evaluateAttemptClaim({ ...retry, now: now + 5_000 });
+    expect(second).toEqual(first);
+    expect(second.ok && second.lease.expiresAt).toBe(lease.expiresAt);
+  });
+
+  it.each([
+    ["a different worker", { worker: { ...worker, workerId: "worker-2" } }],
+    ["a different worker session", { worker: { ...worker, sessionId: "session-2" } }],
+    ["a different worker generation", { worker: { ...worker, generation: 2 } }],
+    ["a different lease ID", { leaseId: "lease-b" }],
+    ["a different service owner", { ownerId: "other-service" }],
+    ["no worker identity", { worker: undefined }],
+    ["recorded execution evidence", { executionEvidence: true }],
+    ["unknown execution evidence", { executionEvidence: undefined }],
+    ["a legacy lease without worker identity", { lease: { leaseId: "lease-a", ownerId: SERVICE_ID,
+      claimedAt: lease.claimedAt, heartbeatAt: lease.heartbeatAt, expiresAt: lease.expiresAt } }],
+  ])("refuses %s", (_name, override) => {
+    expect(evaluateAttemptClaim({ ...retry, ...override } as any)).toEqual({ ok: false, reason: "attempt-already-leased" });
+  });
+
+  it.each(["CANCELED", "COMPLETED", "FAILED", "PENDING"])("refuses a %s Attempt", (status) => {
+    expect(evaluateAttemptClaim({ ...retry, status }).ok && evaluateAttemptClaim({ ...retry, status }).resumed).toBeFalsy();
+  });
+
+  it("refuses once the original lease expired: the Attempt closes as LOST instead", () => {
+    const expired = { ...lease, expiresAt: now };
+    expect(factoryAttemptRequiresReplacementOnClaim({ status: "RUNNING", lease: expired, now })).toBe(true);
+    expect(expiredFactoryLeaseIdIsReplay({ lease: expired, leaseId: "lease-a", now })).toBe(true);
+  });
+
+  describe("execution evidence beyond the claim", () => {
+    const runId = "factory-attempt-1";
+    const claimEvent = { _id: "event-claim", workflowRunId: "attempt-1", idempotencyKey: `factory-lease:${runId}:lease-a:claimed`,
+      _creationTime: lease.claimedAt };
+    const run = { _id: "attempt-1", runId, lease };
+    const evidence = (seed: Record<string, Row[]>, override: Partial<typeof run> = {}) =>
+      factoryLeaseHasExecutionEvidence({ db: memoryDb(seed).db }, { ...run, ...override });
+
+    it("finds none when only the server-authored claim event exists", async () => {
+      await expect(evidence({ runEvents: [claimEvent, { _id: "event-dispatch", workflowRunId: "attempt-1",
+        idempotencyKey: "dispatch:started", _creationTime: lease.claimedAt - 10 }] })).resolves.toBe(false);
+    });
+
+    it("treats a renewal as evidence that the worker received the claim", async () => {
+      await expect(evidence({ runEvents: [claimEvent] }, { lease: { ...lease, heartbeatAt: lease.claimedAt + 20_000 } })).resolves.toBe(true);
+    });
+
+    it("treats any worker event after the claim as evidence", async () => {
+      await expect(evidence({ runEvents: [claimEvent, { _id: "event-executor", workflowRunId: "attempt-1",
+        idempotencyKey: `factory:${runId}:executor:1`, _creationTime: lease.claimedAt + 5 }] })).resolves.toBe(true);
+    });
+
+    it("treats any artifact after the claim as evidence", async () => {
+      await expect(evidence({ runEvents: [claimEvent], runArtifacts: [{ _id: "artifact-1", workflowRunId: "attempt-1",
+        idempotencyKey: `factory:${runId}:lease-a:sandbox`, _creationTime: lease.claimedAt + 5 }] })).resolves.toBe(true);
+    });
+
+    it("fails closed without a lease", async () => {
+      await expect(evidence({ runEvents: [claimEvent] }, { lease: undefined as any })).resolves.toBe(true);
+    });
   });
 });

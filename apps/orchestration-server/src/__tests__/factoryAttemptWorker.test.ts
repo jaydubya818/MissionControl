@@ -1878,15 +1878,17 @@ describe("Fab governed golden path using the canonical MC worker", () => {
     await h.f.worker.stop();
   });
 
-  // KNOWN GAP (Workstream D lead 2, not fixed: needs an MC claim-idempotency
-  // decision). A lost claim response discards the lease ID, so no retry can
-  // resume the committed lease and the Attempt later closes as LOST.
-  it.fails("retries a claim whose response was lost with the same lease ID", async () => {
+  // D-5 (owner-approved 2026-11-29): after a lost claim response the worker
+  // retries with the same lease ID so MC can return the lease it committed.
+  it("retries a claim whose response was lost with the same lease ID", async () => {
     const f = await runFixture("VERIFIED", { durable: true, loseFirstClaimResponse: true });
     await waitForWorker(() => expect(f.worker.status().failedCount).toBe(1));
     await f.worker.tick();
     await waitForWorker(() => expect(f.claimLeaseIds.length).toBe(2));
     expect(f.claimLeaseIds[1]).toBe(f.claimLeaseIds[0]);
+    await waitForWorker(() => expect(f.worker.status().completedCount).toBe(1));
+    await f.worker.tick();
+    expect(f.claimLeaseIds.slice(2).every((id) => id !== f.claimLeaseIds[0])).toBe(true);
     await f.worker.stop();
   });
 

@@ -293,6 +293,7 @@ export const DEFAULT_DEPENDENCIES: FactoryAttemptWorkerDependencies = {
 
 export class FactoryAttemptWorker {
   private readonly active = new Map<string, AbortController>();
+  private readonly pendingClaims = new Map<string, { leaseId: string; sentAt: number }>();
   private readonly activeTasks = new Set<Promise<void>>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
@@ -485,22 +486,34 @@ export class FactoryAttemptWorker {
   }
 
   private async execute(run: any, controller: AbortController) {
-    const leaseId = randomUUID();
+    const runKey = String(run._id);
+    const pendingClaim = this.pendingClaims.get(runKey);
+    const leaseId = pendingClaim?.leaseId ?? randomUUID();
     const verificationAttempt = run.attemptPurpose === "VERIFICATION";
     const timing = this.dependencies.leaseTiming
       ?? { leaseDurationMs: FACTORY_ATTEMPT_LEASE_DURATION_MS, heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS };
-    const claimSentAt = Date.now();
-    const claim = await this.command(
-      verificationAttempt ? "claimVerificationAttempt" : "claimFactoryAttempt",
-      verificationAttempt ? "verification:claim" : "attempts.claim",
-      run,
-      {
-      workflowRunId: run._id,
-      leaseId,
-      leaseDurationMs: timing.leaseDurationMs,
-      workerId: this.identity?.workerId,
-      workerSessionId: this.identity?.sessionId,
-    });
+    // A retried claim keeps the first send time: MC's lease (if committed) dates from it.
+    const claimSentAt = pendingClaim?.sentAt ?? Date.now();
+    let claim: any;
+    try {
+      claim = await this.command(
+        verificationAttempt ? "claimVerificationAttempt" : "claimFactoryAttempt",
+        verificationAttempt ? "verification:claim" : "attempts.claim",
+        run,
+        {
+        workflowRunId: run._id,
+        leaseId,
+        leaseDurationMs: timing.leaseDurationMs,
+        workerId: this.identity?.workerId,
+        workerSessionId: this.identity?.sessionId,
+      });
+    } catch (error) {
+      // Unknown outcome: MC may have committed this lease. Retry with the same
+      // lease ID; MC returns it only if nothing ran and it is still live (D-5).
+      this.pendingClaims.set(runKey, { leaseId, sentAt: claimSentAt });
+      throw error;
+    }
+    this.pendingClaims.delete(runKey);
     if (!claim?.claimed) return;
     const workerLeaseIdentity = claim.lease?.workerId ? {
       workerId: claim.lease.workerId,
