@@ -117,10 +117,23 @@ Fix:
   CANCELED/COMPLETED/FAILED/PENDING; expired lease (LOST + lease-id replay).
   Evidence detection covers renewal, a worker event, an artifact, a missing
   lease (fails closed), and ignores pre-claim dispatch events.
-- **Limits:** `claimInternal` itself is exercised through its pure decision and
-  evidence helpers, not end to end (its fixture surface is very large). A
-  capability-fenced Attempt is refused by the existing
-  `assertCapabilityWorkAuthority` before this path.
+- **End to end (fourth pass):** `convex/__tests__/ownLeaseReclaim.test.ts`
+  drives the real `claimInternal` handler on an in-memory database. Covered:
+  - same-session reclaim after a lost response returns the identical lease with
+    zero writes;
+  - a replay returns the same lease, writes nothing, counts capacity as 0 both
+    times, and leaves exactly one live lease and one claim event;
+  - a different (restarted) session is refused;
+  - a renewal, a worker event or an artifact causes a refusal;
+  - a capability-fenced Attempt is refused (throws) before any decision;
+  - an expired lease is not reclaimed and closes as FAILED/LOST.
+
+  Only `factoryWorkerEligibility` is stubbed, keeping its capacity rule; its
+  full matrix is in `factoryWorkerRuntime.test.ts`.
+- **Defect found by those tests and fixed:** a reclaim re-upserted the
+  "Executor selected" trace observation, rewriting its timestamps (2 failing
+  tests: unexpected `traceObservations` patch). A resumed lease now skips that
+  write.
 
 Clock assumption: the margin holds while worker-to-Convex clock skew stays
 under one heartbeat (20 s). Commands enforce 30 s skew; record skew at worker
@@ -178,6 +191,8 @@ before and after, which pins the existing refusals. Full-suite results are in th
 | Third pass: `apps/orchestration-server: pnpm exec tsc --noEmit` | exit 0 |
 | Third pass: `pnpm exec vitest run convex/__tests__` | 178 files, 2045 passed, 0 failed (`recoveryHardCases`: 40) |
 | Third pass: `pnpm exec tsc --noEmit -p convex`; `node scripts/check-convex-authorization.mjs` | exit 0; ratchet PASS |
+| Fourth pass: `ownLeaseReclaim`, `recoveryHardCases` and the attempt/lease/claim files (`factoryAttempt`, `factoryCandidateBaseAuthority`, `factoryVerificationRetry`, `factoryWorkerRuntime`, `executionWorkerAuthority`, `localCandidateRecovery`) | 8 files, 133 passed |
+| Fourth pass: `pnpm exec vitest run convex/__tests__`; `tsc --noEmit -p convex`; authorization ratchet | 179 files, 2053 passed; exit 0; PASS |
 
 Environment note: the shared worktree install skipped devDependencies
 (`NODE_ENV=production`); this worktree was reinstalled with
