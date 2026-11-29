@@ -20,7 +20,7 @@ database, not from live execution.
 | # | Defect | Reproduction (RED) | Fix |
 | --- | --- | --- | --- |
 | C1 | `operatorControls.setMode` skipped authorization when `projectId` was omitted. An unauthenticated caller, or an owner of tenant A, could write a global `PAUSED`/`KILLED`/`QUARANTINED` control. Global controls are read by `getEffectiveOperatorControl` for every project with no project row (`tasks.ts`, `workflowRuns.ts`, `policy.ts`, `runs.ts`, `automationExecutions.ts`), so a failure response in one workspace could halt every tenant. | `portfolioIsolation.test.ts` › "refuses an unscoped (global) operator mode write…": the mutation resolved with `mode: "KILLED"`, `updatedBy: "anyone"`. | Always call `requireAuthorizedDeliveryScope`. An unscoped write is now refused in `ENFORCED` and `UNPROVISIONED` modes ("An authorized workspace is required"); only `ANONYMOUS_DEMO` (`MC_ALLOW_ANONYMOUS_COMPANY_CONTEXT=1`) keeps the previous behavior. Follow-up: `OperatorControlsModal` no longer sends an unscoped write; with no workspace selected, Apply is disabled and the modal asks for a workspace (test `OperatorControlsModal.test.tsx`, RED then GREEN). |
-| C2 | `metaLoop.resolve` promoted a Factory Learning candidate into a submitted Mission plan once its experiment was `COMPLETED`, whatever the comparison said. Only frozen-replay experiments checked the recommendation. A quality-score regression hidden by a cost gain, a success-rate regression, no difference, or a missing candidate variant all became governed work. | `governedLearningLifecycle.test.ts` › "refuses promotion for …" (4 cases): resolved with `missionPlanId: "plan-1"`. | Learning candidates now require `recommendation === "PROMOTION_RECOMMENDED"` before any Mission is drafted. `docs/FACTORY_VOCABULARY.md` updated: the recommendation is still advisory (never self-approving), but it is a necessary condition. The existing promotion test fixture now carries a promoting recommendation. |
+| C2 | `metaLoop.resolve` promoted a Factory Learning candidate into a submitted Mission plan once its experiment was `COMPLETED`, whatever the comparison said. Only frozen-replay experiments checked the recommendation. A quality-score regression hidden by a cost gain, a success-rate regression, no difference, or a missing candidate variant all became governed work. | `governedLearningLifecycle.test.ts` › "refuses promotion for …" (4 cases): resolved with `missionPlanId: "plan-1"`. | Learning candidates now require `recommendation === "PROMOTION_RECOMMENDED"` before any Mission is drafted. `docs/FACTORY_VOCABULARY.md` updated: the recommendation is still advisory (never self-approving), but it is a necessary condition. The existing promotion test fixture now carries a promoting recommendation. **Owner-accepted 2026-11-29.** |
 | C3 | `metaLoop.recordMeasurement` (needs only `factory.improve`) set any linked proposal to `EFFECTIVE`/`VERIFIED`, including `ROLLED_BACK`, `RETIRED`, `DISMISSED`, `REJECTED`. A rollback that required `factory.approve` and a reason could be silently undone by a lower-privileged measurement. | `governedLearningLifecycle.test.ts` › "does not let a later measurement reopen a … proposal" (4 cases): resolved `{ verdict: "MET" }`. | Refuse measurement for those four terminal statuses. All other statuses unchanged. |
 
 RED run: 9 failed, 34 passed (the 9 failures are exactly C1–C3). GREEN after fixes: all pass.
@@ -49,7 +49,7 @@ Part H — `convex/__tests__/governedLearningLifecycle.test.ts`:
 
 | # | Lead | Why it matters |
 | --- | --- | --- |
-| L1 | **The worker service identity is deployment-global.** One `MISSION_CONTROL_SERVICE_ID`/`SECRET` authenticates every service command; the envelope self-declares `projectId`/`repositoryId`, and scope checks only make the claim consistent with the target. A holder of the secret can register hosts and lease/report in any project of any tenant on that deployment. | Isolation between projects is enforced against routing mistakes, not against a compromised or misconfigured worker. Multi-project qualification needs per-project (or per-worker) credentials bound to `{tenant, project, repositories}`. Highest-priority Part G lead. |
+| L1 | **Partly addressed (owner-approved 2026-11-29), see "Service identity binding" below.** The worker service identity is deployment-global and envelopes self-declare scope. An opt-in binding now restricts an identity to explicit projects/repositories. Still open: a deployment verifies one `MISSION_CONTROL_SERVICE_ID`/`SECRET` pair, so separate per-project secrets (several identities per deployment) are not yet supported. | Until a binding is configured, isolation stops routing mistakes, not a compromised or misbound worker. |
 | L2 | `operatorControls.getCurrent`/`listHistory` are unauthenticated (in the authorization baseline); `listHistory` without a project returns every tenant's controls. `setMode` stores the client-supplied `userId` as `updatedBy`. | Cross-tenant read; audit actor can be spoofed. |
 | L3 | `factory/health` reporting queries (`getFactoryHealth`, `getAdoptionMetrics`, `teamPulse`, `workLedger`) are unauthenticated (baseline) and do `take(N)` across all projects before filtering by project. | Portfolio reports are not tenant-scoped, and a busy project can starve another project's metrics to zero. Do not use them as qualification evidence; compute per-project figures from `by_project` indexes. |
 | L4 | Worker capacity is counted per `workerId` across all projects (`countActiveFactoryWorkerLeases` reads every `RUNNING` run). | By design for one Mac, but a shared worker lets project A's load block B (`worker-capacity-exhausted`). Containment qualification needs one worker per project. |
@@ -62,6 +62,38 @@ Part H — `convex/__tests__/governedLearningLifecycle.test.ts`:
 | L11 | No automatic rollback actuator. If the parent's readiness assessment has expired, rollback needs a fresh assessment first. | Time-to-restore risk during an incident. |
 | L12 | Pre-existing type error: `convex/__tests__/fixtures/factoryReplay.fixture.ts:128` (`requiredApprovals`). Tests are excluded from `convex/tsconfig.json`. | Not caused by this branch. |
 
+## Service identity binding (L1, owner-approved 2026-11-29)
+
+`convex/lib/serviceIdentityBinding.ts`, checked in `authorize()` in
+`convex/serviceCommands.ts` right after the HMAC check and before the payload is
+parsed or any scope is read. Every public service command (35 actions: leases,
+renewals, reports, host registration, reads, inference, incidents, planning,
+review and publication) goes through it.
+
+| Configuration of `MISSION_CONTROL_SERVICE_BINDINGS` | Behavior |
+| --- | --- |
+| unset or blank (today on every deployment) | Legacy behavior, unchanged |
+| valid document without an entry for the service id | Legacy behavior for that id |
+| valid document with an entry for the service id | Declared `projectId` must be in `projectIds`; if `repositoryIds` is present, declared `repositoryId` must be in it. Otherwise `DENIED` receipt (`service-project-not-bound` / `service-repository-not-bound`), before any side effect |
+| anything malformed (bad JSON, wrong schema, unknown keys, empty or duplicate ids, `*`, an invalid entry for any identity) | Every service command refused (`service-binding-invalid`), fail closed |
+
+The envelope scope is already required to equal the target's real scope
+(`claimScoped`), so binding the declared scope binds the target.
+
+**How the primary configures it later** (no deployment was changed here):
+
+```sh
+npx convex env set MISSION_CONTROL_SERVICE_BINDINGS \
+  '{"schema":"mc-service-identity-bindings/v1","bindings":{"<MISSION_CONTROL_SERVICE_ID value>":{"projectIds":["<projectId>"],"repositoryIds":["<workspaceRepositories _id>"]}}}'
+```
+
+Use the exact Convex document ids. Validate the JSON before setting it, because a
+malformed value stops every worker command. To roll back, remove the variable
+(`npx convex env remove MISSION_CONTROL_SERVICE_BINDINGS`). Check after setting:
+an in-scope `hosts.report` heartbeat still succeeds, and a deliberately
+out-of-scope probe produces a `serviceCommandReceipts` row with status `DENIED` and
+the binding reason.
+
 ## Multi-project qualification plan (Part G.3; NOT RUN)
 
 Isolated qualification projects only; never a production project. Every external
@@ -71,8 +103,9 @@ the primary session's or owner's authorization before it exists.
 1. **Topology.** Tenant T1 with projects P1 and P2 (repositories R1, R2); tenant T2
    with project P3 (R3). Repositories are new empty qualification repositories,
    not `mc-qualification-todo`. One worker per project (W1→R1, W2→R2, W3→R3), each with
-   its own `hostId`, checkout root and capacity. Until L1 is fixed the three
-   workers share one service credential; record that as a known limitation.
+   its own `hostId`, checkout root and capacity. The three workers still
+   share one service secret (L1); bind that identity to the qualification projects with
+   `MISSION_CONTROL_SERVICE_BINDINGS` and record the shared secret as a known limitation.
 2. **Factory Versions and budgets.** One version per project (FV1–FV3), each with a
    small WorkOrder cost ceiling and its own price book and Execution Profile.
    Start with the offline `isolated-container` backend (inference denied); add a
@@ -129,18 +162,25 @@ the primary session's or owner's authorization before it exists.
 | `NODE_ENV=test pnpm exec vitest run src/OperatorControlsModal.test.tsx` (apps/mission-control-ui), before UI fix | 1 failed / 1 passed (Apply enabled with no workspace) |
 | same, after UI fix | 2 passed |
 | `pnpm exec tsc --noEmit` (apps/mission-control-ui) | exit 0 |
+| `vitest run convex/__tests__/serviceIdentityBinding.test.ts` before wiring | 71 failed / 85 passed (35 cross-project refusals, 35 malformed-config refusals, replay case) |
+| same, after wiring | 156 passed |
+| `pnpm exec vitest run convex/__tests__` (after binding) | 181 files, 2212 passed, 0 failed |
+| `pnpm exec tsc --noEmit -p convex/tsconfig.json` (after binding) | exit 0 |
+| `pnpm run security:authorization` | 9 passed; ratchet PASS (591 vs 592) |
+| `node scripts/check-runtime-contract.mjs --base 75e5a9b` | PASS: no public validator change; contract stays 64 (no bump required) |
 
 ## Files
 
-- Fixed: `convex/operatorControls.ts`, `convex/factory/metaLoop.ts`, `apps/mission-control-ui/src/OperatorControlsModal.tsx` (C1 follow-up; test `OperatorControlsModal.test.tsx`)
+- Fixed: `convex/operatorControls.ts`, `convex/factory/metaLoop.ts`, `convex/serviceCommands.ts` + new `convex/lib/serviceIdentityBinding.ts` (L1 binding; test `serviceIdentityBinding.test.ts`), `apps/mission-control-ui/src/OperatorControlsModal.tsx` (C1 follow-up; test `OperatorControlsModal.test.tsx`)
 - Tests: `convex/__tests__/portfolioIsolation.test.ts`, `portfolioBudgetIsolation.test.ts`,
   `governedLearningLifecycle.test.ts`, `helpers/memoryDb.fixture.ts`; fixture update in `factoryLearning.test.ts`
 - Docs: `docs/FACTORY_VOCABULARY.md`, this record, the frozen workload JSON and generator
 
 ## Dependencies on the primary session / owner
 
-- Accept or reject the C2 behavior change (comparison is now required, not only advisory).
-- Decide L1 (per-project service credentials) before multi-project qualification, and L6/L7 (link version activation to frozen comparative measurement).
+- C2 accepted by the owner (2026-11-29).
+- Configure `MISSION_CONTROL_SERVICE_BINDINGS` when the qualification projects exist (procedure above). Separate per-project secrets remain open (L1).
+- Decide L6/L7 (link version activation to frozen comparative measurement).
 - Read-only check of `adept-goldfish-756` for unscoped `operatorControls` rows (L5).
 - Authorize the isolated qualification projects, repositories and workers for the plan above.
 - Supply real comparison evidence projections for the frozen suite; no result exists yet.
