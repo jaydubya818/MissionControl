@@ -2,14 +2,15 @@ import { it, expect } from 'vitest';
 import authConfig from '../auth.config';
 import { ownerIdentityMatches } from '../lib/executionPermitAuthority';
 
-// The deployed provider pin (convex/auth.config.ts): the production Clerk issuer and its Convex applicationID.
-const [provider] = authConfig.providers as Array<{ domain: string; applicationID: string }>;
-const clerk = { ownerSubject: 'user_owner', clerkIssuer: provider.domain, clerkAudience: provider.applicationID, clerkAuthorizedParty: 'https://mc.example.test' };
+// The configured Clerk issuer and its Convex applicationID stay pinned in source.
+const [provider] = authConfig.providers;
+const clerk = { ownerSubject: 'user_owner', clerkIssuer: provider.issuer, clerkAudience: provider.applicationID, clerkAuthorizedParty: 'https://mc.example.test' };
 const id = (e: typeof clerk, over: Record<string, unknown> = {}) =>
   ({ subject: e.ownerSubject, issuer: e.clerkIssuer, azp: e.clerkAuthorizedParty, tokenIdentifier: `${e.clerkIssuer}|${e.ownerSubject}`, ...over });
 
-it('pins to the production Clerk issuer and applicationID from auth.config', () => {
-  expect(provider).toEqual({ domain: 'https://dear-sunbird-98.clerk.accounts.dev', applicationID: 'convex' });
+it('pins the configured Clerk issuer and applicationID from auth.config', () => {
+  expect(provider).toEqual({ type: 'customJwt', issuer: 'https://dear-sunbird-98.clerk.accounts.dev', applicationID: 'convex',
+    jwks: 'https://dear-sunbird-98.clerk.accounts.dev/.well-known/jwks.json', algorithm: 'RS256' });
 });
 it('a present aud keeps the original exact check', () => {
   expect(ownerIdentityMatches(id(clerk, { aud: clerk.clerkAudience }), clerk)).toBe(true);
@@ -23,6 +24,9 @@ it('accepts a real Convex identity without aud only for the auth.config-pinned i
   expect(ownerIdentityMatches(id(foreign), foreign)).toBe(false);
   expect(ownerIdentityMatches(id(clerk), clerk, [])).toBe(false);
   expect(ownerIdentityMatches(id(clerk), clerk, [{ domain: clerk.clerkIssuer, applicationID: 'other' }])).toBe(false);
+  expect(ownerIdentityMatches(id(clerk), clerk, [{ type: 'customJwt', issuer: clerk.clerkIssuer, applicationID: 'other' }])).toBe(false);
+  expect(ownerIdentityMatches(id(clerk), clerk, [{ type: 'customJwt', issuer: 'https://foreign.example.test', applicationID: clerk.clerkAudience }])).toBe(false);
+  expect(ownerIdentityMatches(id(clerk), clerk, [{ type: 'customJwt', issuer: clerk.clerkIssuer }])).toBe(false);
 });
 it('has no local-issuer or environment exception', () => {
   const local = { ...clerk, clerkIssuer: 'https://owner-local-identity.myeve.invalid' };
