@@ -85,20 +85,42 @@ failure and a hung renewal both stop before the (scaled) lease expiry with no
 terminal, push or PR; a pure test bounds the production values strictly inside
 the TTL.
 
-**D-5 CONFIRMED, NOT FIXED — a lost claim response turns the Attempt LOST.**
-Two tests, kept as `it.fails` so they flip when fixed:
-- worker: after a lost claim response the retry uses a new lease ID (`expected
+**D-5 CONFIRMED, then FIXED (owner-approved 2026-11-29) — a lost claim
+response turned the Attempt LOST.** Before the owner decision, two tests were
+kept as `it.fails`:
+- worker: after a lost claim response the retry used a new lease ID (`expected
   '<new uuid>' to be '<first uuid>'`);
-- convex: `evaluateAttemptClaim` refuses the same lease ID and worker session
-  while the lease is active (`attempt-already-leased`).
+- convex: `evaluateAttemptClaim` refused the same lease ID and worker session
+  while the lease was active (`attempt-already-leased`).
 
-The fix needs MC to treat a repeated claim (same lease ID, owner, worker
-session and generation, lease active) as idempotent and return the committed
-claim. That changes claim authority semantics in `claimInternal`, including
-capacity accounting and the offline Task transition, so the owner should
-decide it. The worker would also have to keep the pending lease ID across
-ticks. With no fix, the Attempt closes as LOST about 120 s later and needs a
-governed retry. No duplicate execution is possible.
+Both are now passing tests.
+
+Fix:
+- **Worker:** on a claim transport error it keeps `{leaseId, first send time}`
+  for that Attempt and retries with the same lease ID. The entry is cleared on
+  any definite answer. The heartbeat TTL budget counts from the first send.
+- **MC (`claimInternal`, `lib/factoryAttempt.ts`):** a reclaim is allowed only
+  when all of the following hold:
+  - the Attempt is RUNNING;
+  - the original lease is unexpired;
+  - lease ID, service owner, worker ID, worker session and generation all match;
+  - `factoryLeaseHasExecutionEvidence` is false: no renewal, and no run event
+    except MC's own claim event and no artifact since `claimedAt`.
+
+  The reclaim returns the identical committed lease (not extended). It patches
+  nothing, and the claim event and trace are idempotent, so replays are
+  idempotent and never create a second lease. The worker's own lease is not
+  counted twice against its capacity. Every other path is unchanged: expired →
+  LOST; cancelled/terminal → not claimable; capability fence → throws first.
+- **Refusal tests:** different worker, session, generation, lease ID or owner;
+  no worker identity; legacy lease; execution evidence true or unknown;
+  CANCELED/COMPLETED/FAILED/PENDING; expired lease (LOST + lease-id replay).
+  Evidence detection covers renewal, a worker event, an artifact, a missing
+  lease (fails closed), and ignores pre-claim dispatch events.
+- **Limits:** `claimInternal` itself is exercised through its pure decision and
+  evidence helpers, not end to end (its fixture surface is very large). A
+  capability-fenced Attempt is refused by the existing
+  `assertCapabilityWorkAuthority` before this path.
 
 Clock assumption: the margin holds while worker-to-Convex clock skew stays
 under one heartbeat (20 s). Commands enforce 30 s skew; record skew at worker
@@ -109,12 +131,16 @@ hung renewal) failed as quoted above. In the same run the rejection and
 continuous-failure tests also failed, but only because the first failure never
 released its fixture gate; the rejection test passed when run alone, and the
 fixture now always releases gates. After the fix, all 5 heartbeat/TTL tests pass (3 consecutive runs).
-The two D-5 tests failed as quoted, then were marked `it.fails`.
-Full-suite results are in the Evidence table.
+The two D-5 tests failed as quoted, then were marked `it.fails`. Third pass
+(owner-approved D-5): 7 convex tests (reclaim, idempotent replay, 5 evidence)
+and the worker test failed before the fix (`expected { ok: false … } to deeply
+equal { ok: true, … }`; `factoryLeaseHasExecutionEvidence is not a function`;
+worker lease ID mismatch) and pass after it. The refusal cases pass both
+before and after, which pins the existing refusals. Full-suite results are in the Evidence table.
 
 ## LEADS (not reproduced end to end; not fixed)
 
-1. Lost claim response: now CONFIRMED as D-5 above (documented, not fixed).
+1. Lost claim response: CONFIRMED and FIXED as D-5 above.
 2. A receipt whose action was lost after the side effect stays `RECEIVED`
    forever; no reconciler, and the worker cannot read the outcome by command id
    (current behavior pinned in the test).
@@ -148,6 +174,10 @@ Full-suite results are in the Evidence table.
 | Second pass: `apps/orchestration-server: pnpm exec vitest run` | 863 passed, 1 expected fail (D-5), 11 skipped, 0 failed |
 | Second pass: `apps/orchestration-server: pnpm exec tsc --noEmit` | exit 0 |
 | Second pass: `vitest run convex/__tests__/recoveryHardCases.test.ts` | 19 passed, 1 expected fail (D-5) |
+| Third pass (D-5 fix): `apps/orchestration-server: pnpm exec vitest run` | 864 passed, 11 skipped, 0 failed |
+| Third pass: `apps/orchestration-server: pnpm exec tsc --noEmit` | exit 0 |
+| Third pass: `pnpm exec vitest run convex/__tests__` | 178 files, 2045 passed, 0 failed (`recoveryHardCases`: 40) |
+| Third pass: `pnpm exec tsc --noEmit -p convex`; `node scripts/check-convex-authorization.mjs` | exit 0; ratchet PASS |
 
 Environment note: the shared worktree install skipped devDependencies
 (`NODE_ENV=production`); this worktree was reinstalled with
