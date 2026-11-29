@@ -73,9 +73,7 @@
     "test:incidents:v53": "pnpm run test:incidents:v55",
     "test:incidents:v55": "pnpm run ci:prepare && pnpm exec vitest run convex/__tests__/factoryIncident.test.ts convex/__tests__/factoryIncidentControl.test.ts convex/__tests__/factoryIncidentControlRuntime.test.ts convex/__tests__/factoryIncidentBoundaryGuards.test.ts && pnpm --filter mission-control-ui exec vitest run src/controlPlane/FactoryIncidentWorkspace.test.tsx",
     "qualify:planning-containment": "pnpm exec tsx scripts/planning-containment-qualification.mts",
-    "eval:mission-control": "pnpm --filter @mission-control/shared build && node scripts/run-mission-control-eval.mjs --check-baseline",
-    "taskmaster:plan": "taskmaster plan docs/PRD_V2.md",
-    "taskmaster": "taskmaster"
+    "eval:mission-control": "pnpm --filter @mission-control/shared build && node scripts/run-mission-control-eval.mjs --check-baseline"
   },
   "dependencies": {
     "@mission-control/research-adapters": "workspace:*",
@@ -88,7 +86,6 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.12.1",
     "@playwright/test": "^1.50.0",
-    "@taskmasterai/cli": "^1.1.4",
     "@types/node": "^20.11.5",
     "ajv": "8.18.0",
     "ajv-formats": "3.0.1",
@@ -139,7 +136,7 @@
       "hono": "4.13.22",
       "vite": "6.4.5",
       "vitest": "4.1.12",
-      "zod": "4.6.6"
+      "zod@4": "4.6.6"
     }
   }
 }

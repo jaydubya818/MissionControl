@@ -37,3 +37,9 @@ The patched MCP SDK identity is pinned to 1.32.2 in both host and control-plane 
 The combined tree passes workspace-wide typecheck and all workspace tests, including 1,836 backend tests and 848 orchestration tests (11 existing skips). The orchestration server builds and passes its real startup check. Production and all-dependency security audits, the authorization ratchet, repository secret scan and factory documentation checks pass.
 
 A real loopback MCP client/server test using FastMCP 3.33.0, MCP SDK 1.32.2 and Zod 4.6.6 preserves object schema constraints, completes a valid tool call, and rejects invalid input before tool execution. MCP SDK 1.32.2 declares support for `@hono/node-server` 1.x or 2.x; FastMCP declares Zod 4 support. Node 20.18.1 matches the patched Undici engine requirement. These local checks do not close the real Clerk release evidence above.
+
+## Retired optional development dependency
+
+The optional Taskmaster CLI requires Zod 3, whose current release is affected by the high-severity advisory 1243066. Forcing its legacy parser onto Zod 4 is not a qualified fix. This correction removes the development-only CLI dependency and its two command aliases. Its provider-only regression test is removed with the unreachable provider dependency; the required whole-graph security audit remains the guard against reintroducing affected packages. No application source imports the CLI, and no application source imports the incompatible optional `openai/helpers/zod` path. The Zod patch is scoped to major version 4.
+
+Hosted browser jobs use Ubuntu 24.04 because the pinned Playwright release rejects Ubuntu 26.04. The typecheck and startup CI job explicitly tests the Node 20.18.1 floor. Automatic Vercel deployment is disabled for this correction branch, with the existing main guard retained.

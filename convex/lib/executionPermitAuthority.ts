@@ -23,10 +23,10 @@ type ConvexAuthProvider = { type?: string; domain?: string; issuer?: string; app
 export function ownerIdentityMatches(identity: any, enrollment: { ownerSubject: string; clerkIssuer: string; clerkAudience: string; clerkAuthorizedParty: string },
   providers: readonly ConvexAuthProvider[] = authConfig.providers as readonly ConvexAuthProvider[]) {
   if (!identity || identity.subject !== enrollment.ownerSubject || identity.issuer !== enrollment.clerkIssuer
-    || identity.azp !== enrollment.clerkAuthorizedParty) return false;
+    || identity.azp !== enrollment.clerkAuthorizedParty
+    || identity.tokenIdentifier !== `${enrollment.clerkIssuer}|${enrollment.ownerSubject}`) return false;
   if (identity.aud !== undefined) return identity.aud === enrollment.clerkAudience;
-  return identity.tokenIdentifier === `${enrollment.clerkIssuer}|${enrollment.ownerSubject}`
-    && providers.some(provider => (provider.type === 'customJwt' ? provider.issuer : provider.domain) === enrollment.clerkIssuer
+  return providers.some(provider => (provider.type === 'customJwt' ? provider.issuer : provider.domain) === enrollment.clerkIssuer
       && provider.applicationID === enrollment.clerkAudience);
 }
 

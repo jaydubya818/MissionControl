@@ -27,7 +27,7 @@ function fixture(){
  workorder:{_id:'workorder',tenantId:'tenant',projectId:'project',missionId:'mission',missionPlanId:'plan',missionPlanRevision:1,currentRevisionId:'revision',currentRevisionNumber:1,state:'READY'},
  revision:{_id:'revision',workOrderId:'workorder',tenantId:'tenant',projectId:'project',status:'APPLIED',revisionNumber:1},
  permit:{_id:'permit',connectionId:'connection',proposalId:'proposal',workOrderId:'workorder',approvalId:'approval',document:f.document,permitSha256:permitDigest(f.document)}};
- const identity:any={subject:'clerk-subject',issuer:f.enrollment.clerkIssuer,aud:f.enrollment.clerkAudience,azp:f.enrollment.clerkAuthorizedParty};
+ const identity:any={subject:'clerk-subject',issuer:f.enrollment.clerkIssuer,tokenIdentifier:`${f.enrollment.clerkIssuer}|clerk-subject`,aud:f.enrollment.clerkAudience,azp:f.enrollment.clerkAuthorizedParty};
  const ctx:any={db:{get:async(id:string)=>rows[id]},auth:{getUserIdentity:async()=>identity}};
  return {rows,identity,ctx,run:()=>currentPermit(ctx,'permit' as any,true)};
 }

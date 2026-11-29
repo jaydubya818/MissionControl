@@ -16,6 +16,8 @@ it('a present aud keeps the original exact check', () => {
   expect(ownerIdentityMatches(id(clerk, { aud: clerk.clerkAudience }), clerk)).toBe(true);
   expect(ownerIdentityMatches(id(clerk, { aud: 'other' }), clerk)).toBe(false);
   expect(ownerIdentityMatches(id(clerk, { aud: null }), clerk)).toBe(false);
+  expect(ownerIdentityMatches(id(clerk, { aud: clerk.clerkAudience, tokenIdentifier: `${clerk.clerkIssuer}|foreign` }), clerk)).toBe(false);
+  expect(ownerIdentityMatches(id(clerk, { aud: clerk.clerkAudience, tokenIdentifier: undefined }), clerk)).toBe(false);
 });
 it('accepts a real Convex identity without aud only for the auth.config-pinned issuer and applicationID', () => {
   expect(ownerIdentityMatches(id(clerk), clerk)).toBe(true);
