@@ -771,6 +771,8 @@ async function runFixture(
     toolGrant?: boolean;
     localCandidateRecovery?: boolean;
     githubCredentials?: boolean;
+    executionGate?: { started: () => void; release: Promise<void> };
+    rejectExecutorEvidence?: boolean;
   } = {},
 ) {
   const attempt = options.attempt ?? 1;
@@ -998,6 +1000,10 @@ async function runFixture(
         } : leasedClaim;
       }
       reports.push(payload.packet);
+      if (options.rejectExecutorEvidence && !payload.packet.terminal && payload.packet.events?.length === 1
+        && /^factory:.*:executor:/.test(String(payload.packet.events[0]?.idempotencyKey ?? ""))) {
+        return { accepted: false };
+      }
       if (options.expireDuringPublicationIntent && payload.packet.events?.some((event: any) => event.eventType === "PUBLICATION_REQUESTED")) {
         const expiredAt = Date.now() + 11 * 60_000;
         vi.spyOn(Date, "now").mockReturnValue(expiredAt);
@@ -1061,6 +1067,10 @@ async function runFixture(
   }) => {
     const startedAt = Date.now();
     await onSpawn?.(4242);
+    if (options.executionGate) {
+      options.executionGate.started();
+      await options.executionGate.release;
+    }
     await writeFile(
       path.join(cwd, "src", "feature.ts"),
       `export const verified = true; // corrected Attempt ${attempt}\n`,
@@ -1752,5 +1762,33 @@ describe("Fab governed golden path using the canonical MC worker", () => {
     const restarted = f.createRestartedWorker(); await restarted.tick();
     await waitForWorker(() => expect(restarted.status().failedCount).toBe(1));
     expect(f.createPullRequest).toHaveBeenCalledOnce(); expect(f.fabModelCalls()).toBe(calls); await restarted.stop();
+  });
+
+  // Operator cancellation is recorded only by MC: it terminates the Attempt and
+  // fences the lease, so the worker never needs to author CANCELED itself.
+  it("leaves an Attempt interrupted by worker shutdown to lease-expiry LOST reconciliation, never CANCELED", async () => {
+    let started!: () => void;
+    let release!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { started = resolve; });
+    const executionReleased = new Promise<void>((resolve) => { release = resolve; });
+    const f = await runFixture("VERIFIED", { durable: true, executionGate: { started, release: executionReleased } });
+    await executionStarted;
+    const stopping = f.worker.stop();
+    release();
+    await stopping;
+    expect(f.reports.filter((packet) => packet.terminal).map((packet) => packet.terminal.status)).toEqual([]);
+    expect(f.pushFactoryBranch).not.toHaveBeenCalled();
+    expect(f.createPullRequest).not.toHaveBeenCalled();
+    expect(f.worker.status().lastError).toMatch(/shutdown/i);
+  });
+
+  it("records rejected executor evidence as a FAILED Attempt, not an operator cancellation", async () => {
+    const f = await runFixture("VERIFIED", { durable: true, rejectExecutorEvidence: true });
+    await waitForWorker(() => expect(f.worker.status().failedCount).toBe(1));
+    const terminals = f.reports.filter((packet) => packet.terminal).map((packet) => packet.terminal.status);
+    expect(terminals).toEqual(["FAILED"]);
+    expect(f.pushFactoryBranch).not.toHaveBeenCalled();
+    expect(f.createPullRequest).not.toHaveBeenCalled();
+    await f.worker.stop();
   });
 });

@@ -524,16 +524,30 @@ export class FactoryAttemptWorker {
         if (heartbeatTask) await heartbeatTask;
       }
       if (!leaseHealthy) throw new Error("Factory attempt lease was lost before evidence could be recorded.");
-      return await this.command(
+      const send = async (outgoing: any) => await this.command(
         verificationAttempt ? "reportVerificationAttempt" : "reportFactoryAttempt",
         verificationAttempt ? "verification:report" : "attempts.report",
         run,
         {
         workflowRunId: run._id,
         leaseId,
-        packet,
+        packet: outgoing,
         ...workerLeaseIdentity,
       });
+      if (packet?.terminal && packet.terminal.status !== "COMPLETED" && controller.signal.aborted) {
+        // Only MC records operator cancellation: it terminates the Attempt and
+        // fences the lease, so a healthy lease plus a local abort means worker
+        // shutdown or an evidence failure, never an operator cancellation.
+        const { terminal, ...evidence } = packet;
+        if (this.stopped) {
+          // Leave the lease to expire: MC then classifies the Attempt LOST and
+          // requires a replacement (remote backends: RETRYABLE_INFRA).
+          if (Object.keys(evidence).length) await send(evidence);
+          throw new Error("Worker shutdown interrupted the Attempt; its lease is left to expire for LOST reconciliation.");
+        }
+        return await send({ ...evidence, terminal: { ...terminal, status: "FAILED" } });
+      }
+      return await send(packet);
     };
     const assertActive = async () => {
       controller.signal.throwIfAborted();
