@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexV1ExecutorAdapter } from "../codexExecutorAdapter.js";
 import {
   FACTORY_ATTEMPT_LEASE_DURATION_MS,
+  HEARTBEAT_INTERVAL_MS,
+  unconfirmedLeaseDeadline,
   FactoryAttemptWorker,
   factoryRunQueryArgs,
   matchesWorkerScope,
@@ -39,6 +41,7 @@ import {
 const execFileAsync = promisify(execFile);
 const cleanup: string[] = [];
 const fixtureWorkers = new Set<FactoryAttemptWorker>();
+const openGates: Array<() => void> = [];
 // These assertions await real Git/native work on loaded CI runners, not a latency SLO.
 const waitForWorker = (assertion: () => unknown) => vi.waitFor(assertion, { timeout: 10_000 });
 let previousServiceSecret: string | undefined;
@@ -49,6 +52,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  openGates.splice(0).forEach((release) => release());
   await Promise.all([...fixtureWorkers].map(worker => worker.stop()));
   fixtureWorkers.clear();
   vi.restoreAllMocks();
@@ -773,6 +777,9 @@ async function runFixture(
     githubCredentials?: boolean;
     executionGate?: { started: () => void; release: Promise<void> };
     rejectExecutorEvidence?: boolean;
+    leaseTiming?: { leaseDurationMs: number; heartbeatIntervalMs: number };
+    renewOutcome?: (call: number) => "ok" | "throw" | "reject" | "hang";
+    loseFirstClaimResponse?: boolean;
   } = {},
 ) {
   const attempt = options.attempt ?? 1;
@@ -932,6 +939,8 @@ async function runFixture(
   let reconciliationOnly = false;
   let publicationBinding: any;
   let lostCompletionResponse = false;
+  let renewCalls = 0;
+  const claimLeaseIds: string[] = [];
   const authorizePublication = vi.fn(async (payload: any) => (consumedPermit = {
     authorized: !options.loseLeaseBeforePublication,
     publicationPermitId: `permit:${payload.leaseId}`,
@@ -949,7 +958,18 @@ async function runFixture(
         return await authorizePublication(payload);
       }
       if (!payload.packet) {
-        if (command.envelope.capability.endsWith("renew")) return { renewed: !(options.loseLeaseAfterPush && pushFactoryBranchMock.mock.calls.length > 0) };
+        if (command.envelope.capability.endsWith("renew")) {
+          renewCalls += 1;
+          const outcome = options.renewOutcome?.(renewCalls) ?? "ok";
+          if (outcome === "throw") throw new Error("Controlled transient transport failure");
+          if (outcome === "reject") return { renewed: false, reason: "lease-expired" };
+          if (outcome === "hang") return await new Promise(() => undefined);
+          return { renewed: !(options.loseLeaseAfterPush && pushFactoryBranchMock.mock.calls.length > 0) };
+        }
+        claimLeaseIds.push(payload.leaseId);
+        if (options.loseFirstClaimResponse && claimLeaseIds.length === 1) {
+          throw new Error("Controlled loss of the claim response after MC committed it");
+        }
         if (lifecycle === "RESUME") {
           if (!verifiedCandidate) throw new Error("Missing verified candidate fixture state");
           return {
@@ -1119,6 +1139,7 @@ async function runFixture(
     if (publicationWorkspaceSource) return await transferFactoryRecoveryWorkspace(input);
   });
   const dependencies: FactoryAttemptWorkerDependencies = {
+    leaseTiming: options.leaseTiming,
     ensureFactoryWorktree: options.localCandidateRecovery ? vi.fn(async () => undefined) as any : ensureFactoryWorktree,
     ensureVerificationWorktree,
     listChangedFiles,
@@ -1178,6 +1199,8 @@ async function runFixture(
     pushFactoryBranch: pushFactoryBranchMock,
     transferRecovery,
     createRestartedWorker,
+    renewCalls: () => renewCalls,
+    claimLeaseIds,
     worktree,
     verifyPausedCandidate: async () => {
       if (!prepublicationSubject || lifecycle !== "PAUSED") throw new Error("Candidate was not paused before verification");
@@ -1780,6 +1803,91 @@ describe("Fab governed golden path using the canonical MC worker", () => {
     expect(f.pushFactoryBranch).not.toHaveBeenCalled();
     expect(f.createPullRequest).not.toHaveBeenCalled();
     expect(f.worker.status().lastError).toMatch(/shutdown/i);
+  });
+
+  it("bounds unconfirmed execution strictly inside the production lease TTL", () => {
+    const production = { leaseDurationMs: FACTORY_ATTEMPT_LEASE_DURATION_MS, heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS };
+    const latestStop = unconfirmedLeaseDeadline(0, production) + HEARTBEAT_INTERVAL_MS;
+    expect(latestStop).toBe(FACTORY_ATTEMPT_LEASE_DURATION_MS - HEARTBEAT_INTERVAL_MS);
+    expect(latestStop).toBeLessThan(FACTORY_ATTEMPT_LEASE_DURATION_MS);
+    // At least four heartbeat attempts fit before the budget closes.
+    expect(Math.floor(unconfirmedLeaseDeadline(0, production) / HEARTBEAT_INTERVAL_MS)).toBeGreaterThanOrEqual(4);
+  });
+
+  // Lease 1 s, heartbeat 50 ms: the same rules as production (120 s / 20 s), scaled.
+  const FIXTURE_LEASE = { leaseDurationMs: 1_000, heartbeatIntervalMs: 50 };
+  async function heartbeatFixture(outcomeAfterStart: (call: number) => "ok" | "throw" | "reject" | "hang") {
+    let open = false;
+    let renewalsAfterStart = 0;
+    let startedAt = 0;
+    let started!: () => void;
+    let release!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { started = () => { open = true; startedAt = Date.now(); resolve(); }; });
+    const executionReleased = new Promise<void>((resolve) => { release = resolve; });
+    openGates.push(release);
+    const f = await runFixture("VERIFIED", {
+      durable: true, leaseTiming: FIXTURE_LEASE, executionGate: { started, release: executionReleased },
+      renewOutcome: () => { if (!open) return "ok"; renewalsAfterStart += 1; return outcomeAfterStart(renewalsAfterStart); },
+    });
+    await executionStarted;
+    return { f, release, renewalsAfterStart: () => renewalsAfterStart, startedAt: () => startedAt };
+  }
+  const leaseLost = (f: Awaited<ReturnType<typeof runFixture>>) => /lease|authority|renewal/i.test(f.worker.status().lastError ?? "");
+
+  it("tolerates one transient heartbeat transport failure inside the lease TTL and completes", async () => {
+    const h = await heartbeatFixture((call) => call === 1 ? "throw" : "ok");
+    await waitForWorker(() => expect(h.renewalsAfterStart()).toBeGreaterThanOrEqual(3));
+    h.release();
+    await waitForWorker(() => expect(h.f.worker.status().completedCount).toBe(1));
+    expect(h.f.reports.at(-1)?.terminal).toEqual({ status: "COMPLETED" });
+    await h.f.worker.stop();
+  });
+
+  it("still stops execution before lease expiry when renewal stays unconfirmed", async () => {
+    const h = await heartbeatFixture(() => "throw");
+    await waitForWorker(() => expect(leaseLost(h.f)).toBe(true));
+    const stoppedAfter = Date.now() - h.startedAt();
+    expect(stoppedAfter).toBeLessThan(FIXTURE_LEASE.leaseDurationMs);
+    h.release();
+    await waitForWorker(() => expect(h.f.worker.status().failedCount).toBe(1));
+    expect(h.f.reports.filter((packet) => packet.terminal)).toEqual([]);
+    expect(h.f.pushFactoryBranch).not.toHaveBeenCalled();
+    expect(h.f.createPullRequest).not.toHaveBeenCalled();
+    await h.f.worker.stop();
+  });
+
+  it("stops at the first renewal MC rejects (fenced or expired lease), with no tolerance", async () => {
+    const h = await heartbeatFixture(() => "reject");
+    await waitForWorker(() => expect(leaseLost(h.f)).toBe(true));
+    expect(h.renewalsAfterStart()).toBe(1);
+    h.release();
+    await waitForWorker(() => expect(h.f.worker.status().failedCount).toBe(1));
+    expect(h.f.reports.filter((packet) => packet.terminal)).toEqual([]);
+    expect(h.f.pushFactoryBranch).not.toHaveBeenCalled();
+    await h.f.worker.stop();
+  });
+
+  it("stops before lease expiry when a renewal call hangs without any response", async () => {
+    const h = await heartbeatFixture(() => "hang");
+    await waitForWorker(() => expect(leaseLost(h.f)).toBe(true));
+    expect(Date.now() - h.startedAt()).toBeLessThan(FIXTURE_LEASE.leaseDurationMs);
+    h.release();
+    await waitForWorker(() => expect(h.f.worker.status().failedCount).toBe(1));
+    expect(h.f.reports.filter((packet) => packet.terminal)).toEqual([]);
+    expect(h.f.pushFactoryBranch).not.toHaveBeenCalled();
+    await h.f.worker.stop();
+  });
+
+  // KNOWN GAP (Workstream D lead 2, not fixed: needs an MC claim-idempotency
+  // decision). A lost claim response discards the lease ID, so no retry can
+  // resume the committed lease and the Attempt later closes as LOST.
+  it.fails("retries a claim whose response was lost with the same lease ID", async () => {
+    const f = await runFixture("VERIFIED", { durable: true, loseFirstClaimResponse: true });
+    await waitForWorker(() => expect(f.worker.status().failedCount).toBe(1));
+    await f.worker.tick();
+    await waitForWorker(() => expect(f.claimLeaseIds.length).toBe(2));
+    expect(f.claimLeaseIds[1]).toBe(f.claimLeaseIds[0]);
+    await f.worker.stop();
   });
 
   it("records rejected executor evidence as a FAILED Attempt, not an operator cancellation", async () => {

@@ -293,6 +293,18 @@ describe("Attempt claim decisions after crash or terminal state", () => {
       .toEqual({ ok: false, reason: "attempt-not-claimable" });
   });
 
+  // KNOWN GAP (Workstream D lead 2, not fixed: changes MC claim authority).
+  // A worker whose claim response was lost cannot resume the lease MC already
+  // committed to it, even with the identical lease ID and worker session; the
+  // Attempt then closes as LOST at expiry although no executor started.
+  it.fails("lets the same worker session resume its own committed lease after a lost claim response", () => {
+    const worker = { workerId: "worker-1", sessionId: "session-1", generation: 1 };
+    const lease = { leaseId: "lease-a", ownerId: SERVICE_ID, workerId: "worker-1", workerSessionId: "session-1",
+      workerGeneration: 1, claimedAt: now - 1_000, heartbeatAt: now - 1_000, expiresAt: now + LEASE_MS };
+    expect(evaluateAttemptClaim({ status: "RUNNING", lease, leaseId: "lease-a", ownerId: SERVICE_ID, worker,
+      leaseDurationMs: LEASE_MS, now }).ok).toBe(true);
+  });
+
   it("does not hand a crashed worker's expired execution to a new claimant; it requires a replacement Attempt", () => {
     const lease = { leaseId: "lease-a", ownerId: SERVICE_ID, claimedAt: now - 200_000, heartbeatAt: now - 200_000, expiresAt: now - 1 };
     expect(factoryAttemptRequiresReplacementOnClaim({ status: "RUNNING", lease, now })).toBe(true);
