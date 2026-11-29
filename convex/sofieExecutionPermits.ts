@@ -43,3 +43,13 @@ export const acknowledgeControl=action({args:{envelope,payloadJson:v.string()},h
  await authenticateInstalledSofieCommand(args,'enterprise.acknowledgePermitControl');
  return ctx.runMutation(makeFunctionReference<'mutation'>('sofieExecutionPermitState:acknowledgeControl'),args);
 }});
+// MyEve -> MissionControl cancellation of the application's own permit (reduces authority only).
+export const requestCancel=action({args:{envelope,payloadJson:v.string()},handler:async(ctx,args)=>{
+ await authenticateInstalledSofieCommand(args,'enterprise.requestPermitCancel');
+ return ctx.runMutation(makeFunctionReference<'mutation'>('sofieExecutionPermitState:requestCancel'),args);
+}});
+// Informational MissionControl-side permit status for MyEve reconciliation; grants no authority.
+export const readStatus=action({args:{envelope,payloadJson:v.string()},handler:async(ctx,args)=>{
+ await authenticateInstalledSofieCommand(args,'enterprise.readPermitStatus');
+ return ctx.runMutation(makeFunctionReference<'mutation'>('sofieExecutionPermitState:readStatus'),args);
+}});
