@@ -92,7 +92,22 @@ All commits use the operator Git identity with no AI trailers. Diffs reviewed fo
   multi-project qualification); Factory Version activation lacks a frozen-baseline comparison gate; one human can propose
   and approve the same change.
 
-## Owner decisions surfaced (batched)
+## Owner decisions — APPROVED 2026-11-29 10:08 CT
+
+The owner approved all four batched decisions below and stated that pending governance approvals on this program are approved
+(including WorkOrder `ys7mpyw2tahjfc536dbdznnhhd8k4ydn` "Implement the complete to-do application", `AWAITING_APPROVAL`).
+Recording the approval in Mission Control remains the primary session's action through the canonical approval path.
+
+### Observations on the primary run (read-only, 10:10 CT)
+
+- Plan `m97j4af9…` APPROVED with **two** WorkOrders (implement whole app; independent validation). The roadmap milestone asks for
+  dependency-aware decomposition and real agent assignments; a single monolithic implementation WorkOrder is weak evidence of
+  factory planning. Consider whether the Factory Version's planner settings cap decomposition.
+- A second Mission `ms7rky2v…` (DRAFT) and a planning run `m57rbnhy…` stuck `QUEUED` since ~09:24 look like a duplicate
+  submission; close or cancel to keep the record clean.
+- Bind the #257 acceptance contract digest on the validation WorkOrder before it runs.
+
+### Decisions (batched)
 
 1. Always-on Linux host for the control worker (provider, project, hard monthly cap); costs unknown. Recommended: one VM,
    Attempts on exe.dev. (#253)
