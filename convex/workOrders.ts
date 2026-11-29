@@ -1,3 +1,4 @@
+import { internalMutation as administrativeMutation } from "./_generated/server";
 import { dispatchArgs } from './lib/workOrderDispatchArgs';
 import { requireWorkOrderCapabilityAdmission, type CapabilityPermits } from "./lib/capabilityAdmission";
 import { serviceInternalMutation } from "./lib/missionScopedFunctions";
@@ -12,7 +13,7 @@ import { NO_INFERENCE_CONSTRAINT } from "./lib/offlineExecutionPolicy";
 import { deterministicFactoryVersionIssues } from "./lib/factoryWorkflowContract";
 import { factoryVersionExecutionProfileProjection } from "./lib/executionProfileAdmission";
 import { v } from "convex/values";
-import { internalMutation, mutation, query, reviewerMutation } from "./lib/missionScopedFunctions";
+import { internalMutation, mutation, query, reviewerMutation, missionAuthorityDatabase } from "./lib/missionScopedFunctions";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -2998,6 +2999,14 @@ export async function dispatchWorkOrder(
     if (!workflow || !workflow.active) {
       throw new Error(`Workflow not available for dispatch: ${resolvedWorkflowId}`);
     }
+    if (!refreshedWorkOrder.projectId || workflow.projectId !== refreshedWorkOrder.projectId) {
+      throw new Error("Workflow is unavailable for this workspace.");
+    }
+
+    const activeRepositoryMutation = await hasActiveRepositoryMutation(ctx, refreshedWorkOrder.repositoryId);
+    if (refreshedWorkOrder.isMutating !== false && activeRepositoryMutation) {
+      throw new Error("Factory dispatch blocked (repository-mutation-already-active): Wait for the active repository mutation to finish.");
+    }
 
     const delegatedPreparation = args.isolatedLocalDelegation === true
       ? await prepareCanonicalDelegation(ctx, refreshedWorkOrder, args.factoryDefinitionVersionId) : null;
@@ -3054,6 +3063,7 @@ export async function dispatchWorkOrder(
           },
           workOrder: refreshedWorkOrder,
           workflow,
+          activeRepositoryMutation,
         });
     const taskAttempts = selectedTask
       ? existingRuns.filter((run) => run.parentTaskId === selectedTask._id)
@@ -3216,7 +3226,7 @@ export async function dispatchWorkOrder(
       toState: "DISPATCHED",
       actorType: args.actorType,
       actorId,
-      summary: `Dispatch requested for workflow ${resolvedWorkflowId}`,
+      summary: `Dispatch requested for workflow ${workflow.workflowId}`,
       idempotencyKey: `${args.idempotencyKey}:request`,
       metadata: {
         taskId: selectedTask?._id,
@@ -3462,7 +3472,7 @@ export async function dispatchWorkOrder(
       capabilityAuthorities: capabilityAdmission?.authorities,
       tenantId: refreshedWorkOrder.tenantId,
       runId,
-      workflowId: resolvedWorkflowId,
+      workflowId: workflow.workflowId,
       workflowVersion: workflow.version,
       workflowSnapshot,
       projectId: refreshedWorkOrder.projectId,
@@ -3602,7 +3612,7 @@ export async function dispatchWorkOrder(
       actor: actorId ?? args.actorType.toLowerCase(),
       status: "PENDING",
       startedAt: now,
-      commandSummary: `Dispatched ${resolvedWorkflowId}`,
+      commandSummary: `Dispatched ${workflow.workflowId}`,
       idempotencyKey: `${args.idempotencyKey}:run-started`,
       metadata: {
         taskId: selectedTask?._id,
@@ -3627,7 +3637,7 @@ export async function dispatchWorkOrder(
     }
 
     await ctx.db.patch(refreshedWorkOrder._id, {
-      workflowId: resolvedWorkflowId,
+      workflowId: workflow.workflowId,
       state: "DISPATCHED",
       currentExecutionRunId: runDocId,
       updatedAt: now,
@@ -3660,7 +3670,7 @@ export async function dispatchWorkOrder(
       actorType: args.actorType,
       actorId,
       action: "WORK_ORDER_DISPATCHED",
-      description: `Dispatched work order ${refreshedWorkOrder.title} via ${resolvedWorkflowId}`,
+      description: `Dispatched work order ${refreshedWorkOrder.title} via ${workflow.workflowId}`,
       targetType: "WORK_ORDER",
       targetId: refreshedWorkOrder._id,
       metadata: {
@@ -3686,7 +3696,7 @@ export async function dispatchWorkOrder(
       actorId,
       summary: retryOfRun
         ? `Recovery run ${runId} created for terminal run ${retryOfRun.runId}`
-        : `Execution run ${runId} created for ${resolvedWorkflowId}`,
+        : `Execution run ${runId} created for ${workflow.workflowId}`,
       idempotencyKey: `${args.idempotencyKey}:dispatched`,
       metadata: {
         runId,
@@ -4141,9 +4151,18 @@ export const readiness = query({
   },
 });
 
+async function hasActiveRepositoryMutation(ctx: MutationCtx | QueryCtx, repositoryId?: Id<"workspaceRepositories">): Promise<boolean> {
+  if (!repositoryId) return false;
+  const activeRuns = await Promise.all((["PENDING", "RUNNING", "PAUSED"] as const).map(status =>
+    missionAuthorityDatabase(ctx).query("workflowRuns")
+      .withIndex("by_repository_status", q => q.eq("repositoryId", repositoryId).eq("status", status))
+      .filter(q => q.neq(q.field("isMutating"), false)).first()));
+  return activeRuns.some(Boolean);
+}
+
 async function resolveFactoryDispatchBinding(
   ctx: MutationCtx | QueryCtx,
-  input: { args: DispatchArgs & { attemptRunId: string }; workOrder: any; workflow: any; inspect?: boolean }
+  input: { args: DispatchArgs & { attemptRunId: string }; workOrder: any; workflow: any; inspect?: boolean; activeRepositoryMutation?: boolean }
 ): Promise<any | null> {
   const { args, workOrder, workflow } = input;
   if (!args.factoryDefinitionVersionId) {
@@ -4364,12 +4383,8 @@ async function resolveFactoryDispatchBinding(
       offlineAdmission: { profile: executionProfile!, sandboxProfile, projection: factoryVersionExecutionProfileProjection(version)!,
         workflow, repositoryDataClassification, now, projectId: String(version.projectId), tenantId: String(version.tenantId ?? ""),
         purpose: version.purpose ?? "SOFTWARE", agentBindings: version.agentBindings ?? [], deterministicOperation: version.deterministicOperation } });
-  const activeStatuses = ["PENDING", "RUNNING", "PAUSED"] as const;
-  const activeRuns = repository
-    ? (await Promise.all(activeStatuses.map((status) => ctx.db.query("workflowRuns")
-        .withIndex("by_repository_status", (q) => q.eq("repositoryId", repository._id).eq("status", status))
-        .collect()))).flat()
-    : [];
+  const activeRepositoryMutation = input.activeRepositoryMutation
+    ?? await hasActiveRepositoryMutation(ctx, repository?._id);
   const preflightInput = {
     factoryRequired: Boolean(workOrder.missionId || workOrder.repositoryId),
     versionProvided: true,
@@ -4429,7 +4444,7 @@ async function resolveFactoryDispatchBinding(
     })),
     worktreeProvided: Boolean(args.worktree?.trim() || host?.checkoutRoot?.trim()),
     mutating: workOrder.isMutating !== false,
-    activeRepositoryMutation: activeRuns.some((run) => run.isMutating !== false),
+    activeRepositoryMutation,
   };
   if (input.inspect) return {
     checks: [...(localRepositoryAdmission
@@ -6084,7 +6099,7 @@ export const expireGovernanceRecords = mutation({
   },
 });
 
-export const seedDemo = mutation({
+export const seedDemo = administrativeMutation({
   args: {},
   handler: async (ctx) => {
     const existing = await ctx.db

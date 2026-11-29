@@ -1,3 +1,4 @@
+import { loadActiveFactoryWorkerRuns } from "../lib/factoryWorkerCapacity";
 import { assertCapabilityWorkAuthority, capabilityWorkRestriction } from '../lib/capabilityWorkControl';
 import { reconcileFabObservedCost } from "../lib/fabCostPersistence";
 import { serviceInternalMutation, serviceInternalQuery, serviceInternalAction } from "../lib/missionScopedFunctions";
@@ -709,9 +710,7 @@ export const claimInternal = serviceInternalMutation(["attempts.claim", "verific
       // Every claim for every repository reads the same RUNNING index range.
       // Convex serializable transactions therefore retry concurrent phantoms,
       // while the stable worker ID makes capacity global across sessions.
-      const runningAttempts = await ctx.db.query("workflowRuns")
-        .withIndex("by_status", (q) => q.eq("status", "RUNNING"))
-        .collect();
+      const runningAttempts = await loadActiveFactoryWorkerRuns(ctx);
       const activeWorkerLeaseCount = countActiveFactoryWorkerLeases({
         runs: runningAttempts,
         workerId: args.workerId,
@@ -3127,8 +3126,11 @@ async function schedulePolicyV2VerificationAttempt(ctx: any, workOrder: any, sou
   const definitions = await ctx.db.query("factoryDefinitions")
     .withIndex("by_repository", (q: any) => q.eq("repositoryId", sourceAttempt.repositoryId))
     .collect();
-  let definition = definitions.find((candidate: any) => candidate.status === "ACTIVE"
-    && candidate.purpose === "VERIFICATION" && candidate.activeVersionId);
+  let definition;
+  for (const candidate of definitions) {
+    if (candidate.status === "ACTIVE" && candidate.purpose === "VERIFICATION" && candidate.activeVersionId
+      && await ctx.db.get(candidate.activeVersionId)) { definition = candidate; break; }
+  }
   if (sourceAttempt.executionManifest?.harness?.adapter === "isolated-invocation" && sourceAttempt.executionManifest.harness.version === "3") {
     const producerVersion = await ctx.db.get(sourceAttempt.factoryDefinitionVersionId);
     const eligible = [];

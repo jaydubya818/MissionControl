@@ -96,11 +96,17 @@ try {
   for (const [path, expected] of Object.entries(lock.dependencyLocks)) assert.equal(sha256(await readFile(path)), expected, `Dependency lock changed: ${path}`);
   if (suite === 'contracts') {
     await command('report-contracts', process.execPath, ['--test', 'scripts/enterprise-golden-journey/evidence.test.mjs', 'scripts/enterprise-golden-journey/owner-review-controls.test.mjs', 'scripts/enterprise-golden-journey/runtime-recovery-status.test.mjs', 'scripts/enterprise-golden-journey/sofie-contract.test.mjs', 'scripts/enterprise-golden-journey/boundary.test.mjs']);
-    await vitest('fixture-process-regressions', ['scripts/enterprise-compatibility/fixture-process-diagnostics.test.mjs', 'scripts/enterprise-compatibility/database-lifecycle.test.mjs', 'scripts/enterprise-compatibility/fixture-function-timing.test.mjs']);
+    await vitest('fixture-process-regressions', ['scripts/enterprise-compatibility/fixture-process-diagnostics.test.mjs', 'scripts/enterprise-compatibility/database-lifecycle.test.mjs', 'scripts/enterprise-compatibility/fixture-function-timing.test.mjs', 'scripts/enterprise-golden-journey/pull-pinned-image.test.mjs']);
     await vitest('backend-domain-regressions', ['convex/__tests__']);
     await vitest('enterprise-contracts', ['convex/__tests__/enterpriseDelegationAdmission.test.ts', 'convex/__tests__/enterpriseMissionOwner.test.ts', 'convex/__tests__/missionWorkOrderContract.test.ts', 'convex/__tests__/missionGovernance.test.ts', 'convex/__tests__/qualificationGateScope.test.ts']);
   } else if (suite === 'database-concurrency') {
-    await database(); await node('mission-isolation', 'scripts/enterprise-golden-journey/isolation.mjs', [], { MC_ISOLATION_EVIDENCE: join(output, 'isolation.json') });
+    await database(); await node('policy-completion-authority', 'scripts/qualification/policy-completion-authority.mjs', [join(output, 'policy-completion-authority')]);
+    await node('policy-principal-compatibility', 'scripts/qualification/policy-principal-compatibility.mjs', [join(output, 'policy-principal-compatibility')]);
+    await node('approval-authority', 'scripts/qualification/approval-authority.mjs', [join(output, 'approval-authority')]);
+    await node('workflow-entry-authorization', 'scripts/qualification/workflow-entry-authorization.mjs', [join(output, 'workflow-entry-authorization')]);
+    await node('legacy-workspace-authorization', 'scripts/qualification/legacy-workspace-authorization.mjs', [join(output, 'legacy-workspace-authorization')]);
+    await database(); await node('workflow-budget-isolation', 'scripts/qualification/workflow-budget-isolation.mjs', [join(output, 'workflow-budget-isolation')]);
+    await node('mission-isolation', 'scripts/enterprise-golden-journey/isolation.mjs', [], { MC_ISOLATION_EVIDENCE: join(output, 'isolation.json') });
     await node('accounting', 'scripts/enterprise-compatibility/accounting.mjs', [], { MC_ACCOUNTING_EVIDENCE: join(output, 'accounting.json') });
     const evidence = await json(join(output, 'accounting.json')); assert.ok(evidence.checks.length >= 13);
   } else if (suite === 'native-execution') {

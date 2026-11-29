@@ -27,6 +27,12 @@ import { ISOLATED_CONTAINER_POLICY, SUCCESSOR_ISOLATED_RUNTIME_ARTIFACT, SUCCESS
 
 const [buildArgument, dockerExecutable, outputArgument, mode] = process.argv.slice(2);
 if (!buildArgument || !dockerExecutable || !outputArgument || !['prepare', 'execute', 'recovery', 'unknown', 'cancel', 'hybrid'].includes(mode)) throw Error('Build directory, exact Docker executable, fresh output directory and qualified mode required');
+if (process.env.MC_LOCAL_OWNER_UI === '1') {
+  assert.equal(mode, 'hybrid');
+  assert.equal(process.env.MC_OWNER_REVIEW_QUALIFICATION, '1');
+  assert.equal(process.env.MYEVE_CHECKPOINT_H_BROWSER, '1');
+  assert.ok(process.env.MC_SOFIE_RESULT_CONSUMER_ROOT, 'Owner UI requires its authenticated MyEve consumer');
+}
 const build = resolve(buildArgument), output = resolve(outputArgument), repo = process.cwd();
 await mkdir(output);
 const digest = (value: unknown) => `sha256:${sha256Hex(canonicalJson(value))}`;
@@ -52,9 +58,15 @@ async function step(name: string, operation: () => Promise<any>) {
 let hybridProvider: any;
 let resultConsumer: any;
 let ownerReview: any;
+let ownerUi: any;
 let adapter: any, worker: FactoryAttemptWorker | undefined;
 try {
   const s = db.seed; state.seed = s;
+  if(process.env.MC_LOCAL_OWNER_UI === '1') {
+    assert.equal(mode,'hybrid');
+    const {startLocalOwnerBrowser}=await import('./local-owner-browser.mjs');
+    ownerUi=await startLocalOwnerBrowser(db,join(output,'owner-ui'));
+  }
   if (mode === 'hybrid') {
     hybridProvider = await prepareHybridProvider();
     state.delegatedHostQualification = hybridProvider.qualification;
@@ -197,7 +209,7 @@ try {
     input: { title: mode === 'hybrid' ? 'Employee Identity API Contract v1' : 'Native Successor Qualification', paragraphs: mode === 'hybrid' ? ['Contract version: employee-core/v1.', 'Employee identity: employeeId and tenantId are required immutable strings. Cross-tenant identity reuse is forbidden.', 'GET /v1/employees/{employeeId} returns employeeId, tenantId, displayName and employmentStatus. Unknown identities return 404.', 'Recruiting and Onboarding reference employeeId and tenantId. Breaking changes require a new contract version.'] : ['Independent verification precedes enterprise acceptance.'], outputPath: 'docs/qualification.md' } };
   const verification = { reference: VERIFY_DOCUMENT_OPERATION, digest: VERIFY_DOCUMENT_OPERATION_DIGEST,
     input: { path: 'docs/qualification.md', expectedContentSha256: `sha256:${sha256Hex(renderMarkdownCandidate(operation).content)}` } };
-  async function registerNativePair(prefix: string, operation: any, verification: any, contextVerifierId: string) {
+  async function registerNativePair(prefix: string, operation: any, verification: any, contextVerifierId: string, policyEnvelopeId = policy._id) {
   const factories: any = {};
   for (const [purpose, workload, factoryPurpose] of [['producer', operation, 'SOFTWARE'], ['verifier', verification, 'VERIFICATION']] as const) {
     const workflowId = await step(prefix + '-' + purpose + 'Workflow', () => mutate('workflows:registerProduction', { projectId: s.projectId, workflowId: `${prefix}-${purpose}`,
@@ -206,7 +218,7 @@ try {
         outputSchema: { type: 'object', required: ['status'], properties: { status: { type: 'string' } } } }] }));
     const definitionId = await step(prefix + '-' + purpose + 'Factory', () => mutate('factory/configuration:create', { repositoryId, name: `${prefix} ${purpose}`, purpose: factoryPurpose, isolatedQualification: true }));
     const versionId = await step(prefix + '-' + purpose + 'FactoryVersion', () => mutate('factory/configuration:createVersion', { factoryDefinitionId: definitionId, workflowId,
-      executionProfileId: profiles[purpose].executionProfileId, codeScopeIds: [scope.scopeId], agentBindings: [], policyEnvelopeId: policy._id, environmentId: s.environmentId,
+      executionProfileId: profiles[purpose].executionProfileId, codeScopeIds: [scope.scopeId], agentBindings: [], policyEnvelopeId, environmentId: s.environmentId,
       budget: { maxCostUsd: 0.01, maxRuntimeMinutes: 1, maxAttempts: 3 }, verifierIds: [contextVerifierId], riskBoundary: 'GREEN', recovery: { pause: false, cancel: true, retry: true, resume: false } }));
     factories[purpose] = { definitionId, versionId };
     const detail = await query('factory/configuration:getDetail', { factoryDefinitionId: definitionId });
@@ -221,12 +233,15 @@ try {
   return factories;
   }
   const factories = await registerNativePair('native-successor', operation, verification, contextVerifierId);
+  const sharedHostPolicy = await step('sharedHostUnrelatedPolicy', () => mutate('governance/policyEnvelopes:createPolicyEnvelope', {
+    projectId:s.projectId,tenantId:s.tenantId,name:'Unrelated shared-host configuration',rules:{maxResourceCostUsd:1,maxProviderCalls:0,productionAuthority:'NONE',publicationAuthority:'NONE'},metadata:{synthetic:true,repositoryId} }));
+  await step('sharedHostUnrelatedFactoryVersions', () => registerNativePair('shared-host-unused',operation,verification,contextVerifierId,sharedHostPolicy._id));
   state.prepared = true;
   await writeFile(join(output, 'journey.json'), JSON.stringify(state, null, 2) + '\n');
   if (mode === 'prepare') console.log(JSON.stringify({ preparation: 'PASS', nativeExecution: 'NOT_RUN' }));
   else executionQualification: {
     const author = db.client('user_SyntheticPlanAuthorQualification');
-    if (mode === 'hybrid' && process.env.MC_OWNER_REVIEW_QUALIFICATION === '1') ownerReview = await prepareOwnerReviewFixture(db);
+    if (mode === 'hybrid' && process.env.MC_OWNER_REVIEW_QUALIFICATION === '1') ownerReview = await prepareOwnerReviewFixture(db, { applicationSecret: resultConsumer?.applicationSecret, applicationKeyId: resultConsumer?.applicationKeyId, applicationCommand: resultConsumer?.applicationCommand,applicationOwnerHandoff:resultConsumer?.applicationOwnerHandoff,ownerUi });
     const sofie = new SofieEnterpriseContractFixture({
       createDraft: (args: any) => ownerReview ? ownerReview.createMission(args) : mutate('missions:createDraft', args),
       get: (missionId: string) => query('missions:get', { missionId }),
@@ -280,9 +295,19 @@ try {
     const planResult = await step('plan', () => mutate('missions:savePlanDraft', planDraft, author));
     const planId = planResult.plan._id;
     await step('submittedPlan', () => mutate('missions:submitPlan', { projectId: s.projectId, missionId, planId, idempotencyKey: 'native-successor-submit' }, author));
-    const release = await step('approvedPlan', () => mutate('missions:approvePlan', { projectId: s.projectId, missionId, planId,
-      decisionReason: 'Approve this exact synthetic plan and its explicit zero-charge native engineering tariff. No paid, publication or production authority.', idempotencyKey: 'native-successor-approve' }));
-    const workOrder = release.workOrders[0]; state.workOrderId = workOrder._id;
+    const release = await step('approvedPlan', async () => {
+      if (!ownerUi) return mutate('missions:approvePlan', { projectId: s.projectId, missionId, planId,
+        decisionReason: 'Approve this exact synthetic plan and its explicit zero-charge native engineering tariff. No paid, publication or production authority.', idempotencyKey: 'native-successor-approve' });
+      await ownerUi.approvePlan(missionId);
+      const current = await query('missions:get', {missionId});
+      assert.equal(current.mission.currentPlanId, planId);
+      assert.equal(current.plans.find((plan: any) => plan._id === planId)?.status, 'APPROVED');
+      return {workOrders: current.workOrders};
+    });
+    const workOrder = release.workOrders.find((work: any) => work.metadata?.missionBlueprintId === 'native-document');
+    assert.ok(workOrder, 'Approved Plan must release its exact native-document WorkOrder');
+    assert.equal(workOrder.missionPlanId, planId); state.workOrderId = workOrder._id;
+    await step('nonAdminMissionPrincipal', () => mutate('isolationFixture:nonAdminMissionPrincipal', { scope:s }));
     await step('startedMission', () => mutate('missions:start', { missionId, idempotencyKey: 'native-successor-start' }));
     const taskResult = await step('task', () => mutate('tasks:create', { projectId: s.projectId, workOrderId: workOrder._id, title: 'Render exact native document', type: 'DOCS', priority: 3,
       idempotencyKey: 'native-successor-task', source: 'DASHBOARD', createdBy: 'HUMAN', createdByRef: 'user_SyntheticHandoffQualification', metadata: { synthetic: true, qualificationOnly: true } }));
@@ -293,11 +318,22 @@ try {
       if (!result.success) throw Error('Canonical task transition failed: ' + JSON.stringify(result)); return result;
     });
     await reportHost();
-    const dispatchArgs = { workOrderId: workOrder._id, taskId, workflowId: 'native-successor-producer', actorType: 'HUMAN', idempotencyKey: 'native-successor-dispatch',
+    const dispatchArgs = { workOrderId: workOrder._id, taskId, workflowId: 'ignored-request-workflow-alias', actorType: 'HUMAN', idempotencyKey: 'native-successor-dispatch',
       repositoryId, codeScopeIds: [scope.scopeId], owningTeamId: s.teamId, ownerMemberId: s.memberId, executionEnvironment: 'LOCAL', executorHostId: hostId,
       factoryDefinitionVersionId: factories.producer.versionId };
+    await step('privateRepositoryMutationLock', async () => {
+      const peer = await mutate('isolationFixture:repositoryMutationPeer', { workOrderId: workOrder._id });
+      try {
+        assert.equal(await query('workflowRuns:get', { runId: peer.runId }), null);
+        await assert.rejects(mutate('workOrders:dispatch', { ...dispatchArgs, idempotencyKey: 'private-repository-lock' }),
+          /repository-mutation-already-active/);
+      } finally { const { runId: _runId, ...ids } = peer; await mutate('isolationFixture:clearRepositoryMutationPeer', ids); }
+      return { privateRunUnreadable: true, publicDispatchDenied: true, cleanupVerified: true };
+    });
     const dispatch = await step('dispatch', () => mutate('workOrders:dispatch', dispatchArgs));
     if (!dispatch.created || !dispatch.run) throw Error('Native dispatch did not create the canonical Attempt: ' + JSON.stringify(dispatch));
+    assert.equal(dispatch.run.workflowId,'native-successor-producer','Store the workflow actually selected by the immutable Factory version');
+    await assert.rejects(mutate('workflows:remove',{workflowId:dispatch.run.workflowId}),/Cannot delete workflow with active runs/);
     state.producerAttemptId = dispatch.run._id;
     await step('reservedBeforeExecution', () => query('factory/nativeAccounting:readback', { workflowRunId: dispatch.run._id }));
     const duplicate = await step('duplicateDispatch', () => mutate('workOrders:dispatch', dispatchArgs));
@@ -345,6 +381,20 @@ try {
       };
       const value = target[name]; return typeof value === 'function' ? value.bind(target) : value;
     } });
+    await step('privateWorkerCapacity', async()=>{
+      const peers=await mutate('isolationFixture:capacityPeers',{workflowRunId:dispatch.run._id,workerId:hostId});
+      const failures:any[]=[];
+      try {
+        for(const runId of peers.names)assert.equal(await query('workflowRuns:get',{runId}),null);
+        try {
+          const command=createSignedServiceCommand({capability:'attempts.claim',projectId:s.projectId,repositoryId,payload:{workflowRunId:dispatch.run._id,leaseId:randomUUID(),leaseDurationMs:60000,workerId:hostId,workerSessionId:sessionId}});
+          const claim=await scopedServiceClient.action(ref('serviceCommands:claimFactoryAttempt'),command);
+          assert.equal(claim.claimed,false);assert.equal(claim.reason,'worker-capacity-exhausted');
+        } catch(error){failures.push({check:'service-claim-counts-private-worker-leases',error:String(error)});}
+      } finally {await mutate('isolationFixture:clearCapacityPeers',{missionId:peers.missionId,runIds:peers.runIds});}
+      assert.deepEqual(failures,[]);
+      return {privateRunsUnreadable:true,routingCapacity:"SHARES_ENFORCEMENT_QUERY_WITH_CLAIM",serviceClaimDenied:true,cleanupVerified:true};
+    });
     let lostExecutionAck = false, duplicateDeliveries = 0, restarted = false, recoveryInitialPollCompleted = false;
     const recoveryClient = new Proxy(scopedServiceClient, { get(target, name) {
       if (name === 'action') return async (reference: any, command: any) => {
@@ -545,22 +595,33 @@ try {
         isolatedEnterpriseQualification: true, idempotencyKey: 'hybrid-integration-accept' }));
       assert.equal(accepted.accepted, true);
       await handoff(integrationWO._id, integrationDispatch.run._id, 'integration-proof', integrationArtifacts.filter((a: any) => a.workflowRunId === integrationDispatch.run._id).map((a: any) => a._id));
+      const ownerRejected = Boolean(ownerReview && process.env.MC_OWNER_REVIEW_DECISION === 'REJECT');
+      const acceptOwnerResult = async () => {
+        const ownerReadback = await step('sofieNeedsYou', () => sofie.readback(missionId));
+        assert.equal(ownerReadback.state, 'AWAITING_ACCEPTANCE');
+        assert.equal(ownerReadback.acceptanceEligible, true);
+        assert.ok(ownerReadback.needsYou);
+        for (const client of [db.other, db.anonymous, db.peer]) assert.equal(await query('missions:get', { missionId }, client), null);
+        await step('missionReadIsolation', async () => ({ crossTenant: 'DENIED', anonymous: 'DENIED',
+          sameTenantOtherOwner: 'DENIED', strictOwnerIsolation: 'PASS' }));
+        const missionAcceptance = await step('hybridMissionAcceptance', () => sofie.accept(missionId, s.operatorId));
+        assert.equal(missionAcceptance.mission.state, ownerRejected ? 'BLOCKED' : 'DONE');
+        if (ownerRejected) await assert.rejects(() => mutate('missions:accept', { missionId, acceptedBy:s.operatorId, idempotencyKey:'reject-cannot-accept' }));
+      };
+      const acceptBeforeSecurity = Boolean(resultConsumer && process.env.MYEVE_RESULT_SECURITY_COHORT
+        && process.env.MYEVE_CHECKPOINT_H_BROWSER !== '1' && !ownerRejected);
+      if(ownerUi) await ownerReview.authorizeBrowserResultRead();
+      const ownerTiming = ownerUi ? db.createOwnerResultTimingCapture(async (evidence: any, phase: number) => {
+        state.completedResultFunctionTiming = evidence;
+        await writeFile(join(output, phase === 1 ? 'before-owner-result-function-timing.json' : 'completed-result-function-timing.json'), JSON.stringify(evidence, null, 2) + '\n');
+      }) : undefined;
       if (resultConsumer) await step('completedEnterpriseResultConsumer', () => process.env.MYEVE_CHECKPOINT_H_BROWSER === '1'
-        ? db.captureCompletedResultTiming(() => resultConsumer.qualify(missionId), async (evidence: any) => {
+        ? ownerTiming ? ownerTiming(() => resultConsumer.qualify(missionId)) : db.captureCompletedResultTiming(() => resultConsumer.qualify(missionId), async (evidence: any) => {
           state.completedResultFunctionTiming = evidence;
           await writeFile(join(output, 'completed-result-function-timing.json'), JSON.stringify(evidence, null, 2) + '\n');
-        }) : resultConsumer.qualify(missionId));
-      const ownerReadback = await step('sofieNeedsYou', () => sofie.readback(missionId));
-      assert.equal(ownerReadback.state, 'AWAITING_ACCEPTANCE');
-      assert.equal(ownerReadback.acceptanceEligible, true);
-      assert.ok(ownerReadback.needsYou);
-      for (const client of [db.other, db.anonymous, db.peer]) assert.equal(await query('missions:get', { missionId }, client), null);
-      await step('missionReadIsolation', async () => ({ crossTenant: 'DENIED', anonymous: 'DENIED',
-        sameTenantOtherOwner: 'DENIED', strictOwnerIsolation: 'PASS' }));
-      const missionAcceptance = await step('hybridMissionAcceptance', () => sofie.accept(missionId, s.operatorId));
-      const ownerRejected = Boolean(ownerReview && process.env.MC_OWNER_REVIEW_DECISION === 'REJECT');
-      assert.equal(missionAcceptance.mission.state, ownerRejected ? 'BLOCKED' : 'DONE');
-      if (ownerRejected) await assert.rejects(() => mutate('missions:accept', { missionId, acceptedBy:s.operatorId, idempotencyKey:'reject-cannot-accept' }));
+        }) : resultConsumer.qualify(missionId, acceptBeforeSecurity ? {beforeSecurity: acceptOwnerResult} : undefined));
+      if (!acceptBeforeSecurity) await acceptOwnerResult();
+      if(ownerUi) await step('acceptedResultOwnerBrowser',()=>ownerTiming(() => resultConsumer.afterOwnerAcceptance()));
       if (ownerReview) await step('linkedOwnerReview', async () => ownerReview.report());
       await db.restart();
       const finalAccounting = await step('hybridDurableAccounting', () => query('factory/nativeAccounting:readback', { workflowRunId: integrationDispatch.run._id }));
@@ -603,6 +664,7 @@ try {
     }
     await writeFile(join(output, 'durable-records.json'), JSON.stringify(records, null, 2) + '\n');
     await resultConsumer?.stop();
+    await ownerUi?.stop();
     await db.stop(); await hybridProvider?.f.stop();
     const admitted = state.repositoryAdmission;
     if (admitted) {

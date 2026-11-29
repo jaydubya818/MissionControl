@@ -1,5 +1,5 @@
 import { fixtureProcessFailure, openFixtureBackendLog, runFixtureCommand } from './fixture-process-diagnostics.mjs';
-import { captureCompletedResultFunctionTiming, readFixtureFunctionLogPage } from './fixture-function-timing.mjs';
+import { captureCompletedResultFunctionTiming, createOwnerResultFunctionTimingCapture, readFixtureFunctionLogPage } from './fixture-function-timing.mjs';
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, writeFile, copyFile, symlink, cp, rm, appendFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -21,6 +21,7 @@ export async function startFixtureDatabase(repo, { canonicalAccounting = false, 
   const url = `http://127.0.0.1:${port}`;
   let backend;
   let backendLog;
+  let destruction;
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, CI: "1", CONVEX_TELEMETRY_DISABLED: "1",
     CONVEX_SELF_HOSTED_URL: url };
   async function start() {
@@ -44,7 +45,12 @@ export async function startFixtureDatabase(repo, { canonicalAccounting = false, 
     try { if (backend?.pid && backend.exitCode === null && backend.signalCode === null) { const exited = once(backend, "exit"); backend.kill("SIGTERM"); await exited; } }
     finally { await backendLog?.close(); backendLog = undefined; }
   }
-  async function destroy() { try { await stop(); } finally { await rm(root, { recursive: true }); } await audit("DESTROYED"); }
+  function destroy() {
+    return destruction ??= (async () => {
+      try { await stop(); } finally { await rm(root, { recursive: true, force: true }); }
+      await audit("DESTROYED");
+    })();
+  }
   const copied = new Set();
   async function copyClosure(relative) {
     if (copied.has(relative)) return; copied.add(relative);
@@ -116,22 +122,35 @@ export async function startFixtureDatabase(repo, { canonicalAccounting = false, 
       c.setAdminAuth(key, { subject, issuer: "https://fixture.example.test", email: `${subject}@example.test`, ...(installedPermits ? {aud:"convex",azp:"https://mc.example.test"} : {}) });
       return c;
     }
-    const owner = client(nativeExecution ? "user_SyntheticHandoffQualification" : "fixture-owner"), other = client("fixture-other");
+    const ownerSubject = nativeExecution ? "user_SyntheticHandoffQualification" : "fixture-owner";
+    const owner = client(ownerSubject), other = client("fixture-other");
+    const maintenance = new ConvexHttpClient(url); maintenance.setAdminAuth(key);
     const seed = await owner.mutation(nativeExecution ? "nativeFixture:seed" : "fixtureSeed:seed", {});
-    return { root, seed, owner, other, peer: client("fixture-peer"), anonymous: new ConvexHttpClient(url), stop,
-      ...(nativeExecution || installedPermits ? { client, captureCompletedResultTiming(operation, retain) {
+    return { root, seed, ownerSubject, maintenance, owner, other, peer: client("fixture-peer"), anonymous: new ConvexHttpClient(url), stop,
+      ...(nativeExecution || installedPermits ? { client, runLegacyWorkflowSeeder() {
+        return runFixtureCommand("SEED_LEGACY_WORKFLOWS", process.execPath, ["--import", "tsx", join(repo, "scripts/seed-workflows.ts")],
+          { cwd: repo, env, encoding: "utf8", timeout: 60000, stdio: "pipe" });
+      }, captureCompletedResultTiming(operation, retain) {
         return captureCompletedResultFunctionTiming(cursor => readFixtureFunctionLogPage(url, key, cursor), operation, retain);
+      }, createOwnerResultTimingCapture(retain) {
+        return createOwnerResultFunctionTimingCapture(cursor => readFixtureFunctionLogPage(url, key, cursor), retain);
+      }, localBrowserCredentials() {
+        // Only this disposable loopback fixture exposes synthetic browser auth.
+        return {url,key,subject:ownerSubject,projectId:seed.projectId};
       }, subscription(subject) {
         const c = new ConvexClient(url);
         c.setAdminAuth(key, { subject, issuer: "https://fixture.example.test", email: `${subject}@example.test` });
         return c;
       }, setEnvironment(name, value) {
         const installedFields=installedPermits?["MC_SOFIE_FACTORY_RESULT_PINS","MC_SOFIE_INSTALLED_ORIGINS","MC_SOFIE_CONNECTION_SECRETS","MC_SOFIE_PERMIT_SIGNING_KEYS","MC_CAPABILITY_ENVIRONMENT","MC_CAPABILITY_INSTALLATION_ID","MC_CAPABILITY_BINDINGS_JSON","MC_CAPABILITY_RECEIVER_RECOVERY_STATE","MC_CAPABILITY_RECEIVER_EPOCH"]:[];
-        if (![...installedFields,"MC_LOCAL_DELEGATION_QUALIFICATION", "MC_LOCAL_REPOSITORY_ADMISSION", "MC_OFFLINE_QUALIFICATION_ENVIRONMENT_ID", "MISSION_CONTROL_SERVICE_ID", "MISSION_CONTROL_SERVICE_COMMAND_SECRET", "MC_SOFIE_READINESS_ENVIRONMENT_ID", "MC_SOFIE_APPLICATION_SECRET", "MC_SOFIE_APPLICATION_KEY_ID", "MC_SOFIE_APPLICATION_OWNER_ID"].includes(name)) throw Error("Unapproved native fixture environment field");
+        if (![...installedFields,"MC_LOCAL_DELEGATION_QUALIFICATION", "MC_LOCAL_REPOSITORY_ADMISSION", "MC_OFFLINE_QUALIFICATION_ENVIRONMENT_ID", "MISSION_CONTROL_SERVICE_ID", "MISSION_CONTROL_SERVICE_COMMAND_SECRET", "MC_SOFIE_READINESS_ENVIRONMENT_ID", "MC_SOFIE_APPLICATION_SECRET", "MC_SOFIE_APPLICATION_KEY_ID", "MC_SOFIE_APPLICATION_OWNER_ID", "MC_CAPABILITY_CONTROL_ENABLED", "MC_CAPABILITY_ENVIRONMENT", "MC_CAPABILITY_INSTALLATION_ID"].includes(name)) throw Error("Unapproved native fixture environment field");
         runFixtureCommand("SET_ENVIRONMENT", process.execPath, [cli, "env", "set", name, value, "--url", url, "--admin-key", key],
           { cwd: root, env, encoding: "utf8", timeout: 20000, stdio: "pipe" });
       } } : {}),
       destroy,
-      restart: async () => { await stop(); await start(); }, copied: [...copied] };
+      restart: async () => {
+        if (destruction) throw Error("Disposable fixture has already been destroyed.");
+        await stop(); await start();
+      }, copied: [...copied] };
   } catch (error) { await destroy(); throw error; }
 }

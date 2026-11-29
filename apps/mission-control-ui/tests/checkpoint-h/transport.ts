@@ -105,6 +105,36 @@ const proposalList = {
       : [],
   truncated: scenario === "truncated-list" || scenario === "truncated-empty",
 };
-export const useQuery = () => proposalList;
+export const useQuery = (reference:any) => {
+  const name=getFunctionName(reference);
+  if(name === "workOrders:factoryOverview") return {summary:{activeWorkOrders:0,blockedWorkOrders:0,awaitingApproval:0,staleEvidence:0,runsNeedingAttention:0,recentlyAccepted:0,verificationFailures:0,approvalsPending:0},recentAccepted:[],blockedWorkOrders:[],approvalQueue:[],staleEvidence:[],runsNeedingAttention:[]};
+  if(name === "workflowMetrics:getAllMetrics") return [];
+  if(name.startsWith("registry/") || name === "governance/policyEnvelopes:listPolicyEnvelopes") return [];
+  if(name === "governance/policyEnvelopes:evaluate") return {decision:"ALLOW",source:"fallback"};
+  if(name === "agents:list" || name === "agents:listAll") return [{_id:"agent-fixture",name:"Quarantined fixture agent",role:"SPECIALIST",status:"QUARANTINED",spendToday:0,budgetDaily:1,budgetPerRun:1,allowedTaskTypes:[],lastHeartbeatAt:Date.now(),errorStreak:1}];
+  if(name === "tasks:list" || name === "tasks:listAll" || name === "contentDrops:list" || name === "projects:list") return [];
+  if(name === "projects:get") return {_id:"project-ui-fixture",name:"Component fixture"};
+  if(name === "contentDrops:getStats") return {total:0,byStatus:{},byType:{}};
+  if(name === "workflowMetrics:getSummary") return {total:0,completed:0,failed:0,running:0,paused:0,successRate:0,avgDurationMs:0,totalRetries:0,totalEscalations:0};
+  if(name === "workflows:list") return [
+    {_id:"workflow-own",workflowId:"scoped",name:"Scoped workflow",description:"Component fixture only",projectId:"project-ui-fixture",contractVersion:"factory-workflow-contract/v1",agents:[],steps:[]},
+    {_id:"workflow-global",workflowId:"global",name:"Global workflow",description:"Not directly startable",agents:[],steps:[]},
+    {_id:"workflow-foreign",workflowId:"foreign",name:"Foreign workflow",description:"Another workspace",projectId:"other",contractVersion:"factory-workflow-contract/v1",agents:[],steps:[]},
+    {_id:"workflow-governed",workflowId:"governed",name:"Governed workflow",description:"Requires WorkOrder admission",projectId:"project-ui-fixture",contractVersion:"factory-workflow-contract/v2",agents:[],steps:[]},
+  ];
+  if(name === "softwareFactoryControlPlane:listWorkspaceStructure") return {
+    teams:[{_id:"team-ui-fixture",name:"Fixture team",status:"ACTIVE"}],
+    members:[{_id:"member-ui-fixture",name:"Fixture owner",active:true}],
+    memberships:[{teamId:"team-ui-fixture",memberId:"member-ui-fixture",active:true}],
+  };
+  if(name === "projects:listRepositories") return [{repositoryId:"repo-ui-fixture",displayName:"Fixture repository",status:"READY"}];
+  if(name === "projects:listCodeScopes") return [{_id:"scope-ui-fixture",name:"Fixture scope",active:true}];
+  return proposalList;
+};
+functions["missions:updateDraft"] = async(args) => ({mission:{...args,_id:args.missionId,state:"DRAFT"},updated:true});
+functions["workflowRuns:start"] = async() => ({runId:"component-fixture-no-execution"});
+functions["workflowMetrics:refreshAll"] = async() => { throw new Error("Synthetic refresh refusal — try again"); };
 export const useMutation = (reference: any) =>
   functions[getFunctionName(reference)];
+
+export const useAction = useMutation;

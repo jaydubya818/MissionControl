@@ -352,6 +352,27 @@ import type * as workflowRecoveryCanary from "../workflowRecoveryCanary.js";
 import type * as workflowRuns from "../workflowRuns.js";
 import type * as workflows from "../workflows.js";
 import type * as workspaceHostBindings from "../workspaceHostBindings.js";
+import type * as capabilityChallenges from "../capabilityChallenges.js";
+import type * as capabilityLifecycle from "../capabilityLifecycle.js";
+import type * as capabilityPolicy from "../capabilityPolicy.js";
+import type * as factory_intake from "../factory/intake.js";
+import type * as factory_replay from "../factory/replay.js";
+import type * as lib_capabilityAdmission from "../lib/capabilityAdmission.js";
+import type * as lib_capabilityLifecycleInventory from "../lib/capabilityLifecycleInventory.js";
+import type * as lib_capabilityLifecycleWire from "../lib/capabilityLifecycleWire.js";
+import type * as lib_capabilityOrderingWire from "../lib/capabilityOrderingWire.js";
+import type * as lib_capabilityPolicySchema from "../lib/capabilityPolicySchema.js";
+import type * as lib_capabilityReceiverRecovery from "../lib/capabilityReceiverRecovery.js";
+import type * as lib_capabilityWorkControl from "../lib/capabilityWorkControl.js";
+import type * as lib_fabCostPersistence from "../lib/fabCostPersistence.js";
+import type * as lib_fabObservedCost from "../lib/fabObservedCost.js";
+import type * as lib_factoryIntake from "../lib/factoryIntake.js";
+import type * as lib_factoryReplay from "../lib/factoryReplay.js";
+import type * as lib_factoryReplayPersistence from "../lib/factoryReplayPersistence.js";
+import type * as lib_factoryReplaySchema from "../lib/factoryReplaySchema.js";
+import type * as lib_researchLabDockerScope from "../lib/researchLabDockerScope.js";
+import type * as lib_reviewFacets from "../lib/reviewFacets.js";
+import type * as lib_workOrderDispatchArgs from "../lib/workOrderDispatchArgs.js";
 
 import type {
   ApiFromModules,
@@ -704,6 +725,27 @@ declare const fullApi: ApiFromModules<{
   workflowRuns: typeof workflowRuns;
   workflows: typeof workflows;
   workspaceHostBindings: typeof workspaceHostBindings;
+  "factory/intake": typeof factory_intake;
+  "factory/replay": typeof factory_replay;
+  "lib/capabilityAdmission": typeof lib_capabilityAdmission;
+  "lib/capabilityLifecycleInventory": typeof lib_capabilityLifecycleInventory;
+  "lib/capabilityLifecycleWire": typeof lib_capabilityLifecycleWire;
+  "lib/capabilityOrderingWire": typeof lib_capabilityOrderingWire;
+  "lib/capabilityPolicySchema": typeof lib_capabilityPolicySchema;
+  "lib/capabilityReceiverRecovery": typeof lib_capabilityReceiverRecovery;
+  "lib/capabilityWorkControl": typeof lib_capabilityWorkControl;
+  "lib/fabCostPersistence": typeof lib_fabCostPersistence;
+  "lib/fabObservedCost": typeof lib_fabObservedCost;
+  "lib/factoryIntake": typeof lib_factoryIntake;
+  "lib/factoryReplay": typeof lib_factoryReplay;
+  "lib/factoryReplayPersistence": typeof lib_factoryReplayPersistence;
+  "lib/factoryReplaySchema": typeof lib_factoryReplaySchema;
+  "lib/researchLabDockerScope": typeof lib_researchLabDockerScope;
+  "lib/reviewFacets": typeof lib_reviewFacets;
+  "lib/workOrderDispatchArgs": typeof lib_workOrderDispatchArgs;
+  capabilityChallenges: typeof capabilityChallenges;
+  capabilityLifecycle: typeof capabilityLifecycle;
+  capabilityPolicy: typeof capabilityPolicy;
 }>;
 
 /**

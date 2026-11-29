@@ -1,3 +1,4 @@
+import { legacyWorkspaceAccess } from './legacyWorkspaceAccess';
 import { SOFIE_APPLICATION } from '../../packages/shared/src/sofieEnterprise';
 import { getFunctionName } from 'convex/server';
 import { authorizeSofieApplicationCommand, requireSofieApplicationAuthority, type SofieApplicationAuthority } from './sofieEnterpriseAuthority';
@@ -17,7 +18,7 @@ const authorityDatabase = Symbol("missionAuthorityDatabase");
 const checkArguments = Symbol("missionArguments");
 const serviceAuthority = Symbol("serviceAuthority");
 export function missionServiceBinding(ctx: Context): ServiceAttemptAuthority | undefined { return (ctx as any)[serviceAuthority]; }
-export function missionAuthorityDatabase(ctx: Context): Context["db"] {
+export function missionAuthorityDatabase<T extends Context>(ctx: T): T["db"] {
   return (ctx as any)[authorityDatabase] ?? ctx.db;
 }
 
@@ -32,6 +33,7 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
   const completedReads = new Map<string, readonly string[]>();
   let authorizationEpoch = 0;
   let pendingWrites = 0;
+  let applicationBindings: Promise<{versionId: string; policyId: string}[]> | undefined;
   let writeQueue: Promise<unknown> = Promise.resolve();
   // Existing handlers issue Promise.all writes. Serialize at this boundary so
   // each sibling validates current authority after the previous write finishes.
@@ -49,7 +51,24 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
     if (key === "get") return (id: string) => read(id);
     const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value;
   } }) };
-  const invalidate = (id: string) => { rowCache.clear(); decisions.clear(); resourceDecisions.clear(); completedReads.clear(); authorizationEpoch++; };
+  const legacyAllowed = legacyWorkspaceAccess(policyCtx as Context, read, lineage);
+  const invalidate = (id: string) => { applicationBindings = undefined; legacyAllowed.invalidate(); rowCache.clear(); decisions.clear(); resourceDecisions.clear(); completedReads.clear(); authorizationEpoch++; };
+  function applicationFactoryBindings() {
+    return applicationBindings ??= (async () => {
+      if (!application?.missionId || !["enterprise.read", "enterprise.result"].includes(application.request.operation)) return [];
+      const runs = await raw.query("workflowRuns").withIndex("by_mission", q => q.eq("missionId", application.missionId as any)).take(1001);
+      if (runs.length > 1000) return [];
+      const result: {versionId: string; policyId: string}[] = [];
+      for (const run of runs) {
+        if (run.projectId !== application.connection.projectId || run.tenantId !== application.connection.tenantId
+          || !run.factoryDefinitionVersionId || !run.policyEnvelopeId) continue;
+        const version = await read(run.factoryDefinitionVersionId);
+        if (version?.policyEnvelopeId === run.policyEnvelopeId && version.projectId === run.projectId && version.tenantId === run.tenantId)
+          result.push({versionId: version._id, policyId: run.policyEnvelopeId});
+      }
+      return result;
+    })();
+  }
   function allowed(row: Row | null, capability: MissionCapability, seen = new Set<string>(), table?: string, epoch = authorizationEpoch): Promise<boolean> {
     if (epoch !== authorizationEpoch || pendingWrites) return Promise.resolve(false);
     if (capability !== "READ" || !row?._id) return evaluateAllowed(row, capability, seen, table, epoch);
@@ -73,9 +92,15 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
     return resourceDecisions.get(key)!;
   }
   async function evaluateAllowed(row: Row | null, capability: MissionCapability, seen: Set<string>, table: string | undefined, epoch: number): Promise<boolean> {
+    const hasAncestor = seen.size > 0;
+    const dependencyRead = capability === "READ" || hasAncestor;
     if (epoch !== authorizationEpoch) return false;
     if (!row) return true;
     table ??= row._id ? lineage.tableOf(row._id) ?? undefined : undefined;
+    if ((service || application) && !dependencyRead
+      && ["workspaceHostBindings", "factoryDefinitions", "factoryDefinitionVersions", "factoryReadinessAssessments"].includes(table ?? "")) return false;
+    if (application && table === "factoryDefinitionVersions"
+      && !(await applicationFactoryBindings()).some(binding => binding.versionId === row._id)) return false;
     if (application && capability !== "READ") {
       const op = application.request.operation;
       if (table === "serviceCommandReceipts") {
@@ -150,11 +175,20 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
         if (nodes.length !== 1 || !await allowed(nodes[0], capability, seen, "knowledgeGraphNodes", epoch)) return false;
       }
     }
+    // Host inventory and the mutable active-version pointer describe available
+    // configuration, not the immutable configuration selected by this Attempt.
+    // Keep every other provenance field and direct version authorization intact.
+    const configurationRow = (service || application) && dependencyRead && table === "workspaceHostBindings" && row.workerRuntime
+      ? { ...row, workerRuntime: { ...row.workerRuntime, factoryVersionBindings: [] } }
+      : (service || application) && dependencyRead && table === "factoryDefinitions"
+        ? { ...row, activeVersionId: undefined, ...(row.qualificationActivation ? { qualificationActivation: {
+          ...row.qualificationActivation, factoryDefinitionVersionId: undefined, assessmentId: undefined,
+        } } : {}) } : row;
     const lineageRow = service && table === "workOrders" && row._id === service.workOrderId
-      ? { ...row, dependencies: [] }
+      ? { ...configurationRow, dependencies: [] }
       : service && table === "workOrderRevisions" && row.workOrderId === service.workOrderId
-        ? { ...row, ...Object.fromEntries(["requestedChanges", "previousSnapshot", "nextSnapshot"].map(key => [key, { ...row[key], dependencies: [] }])) }
-        : row;
+        ? { ...configurationRow, ...Object.fromEntries(["requestedChanges", "previousSnapshot", "nextSnapshot"].map(key => [key, { ...row[key], dependencies: [] }])) }
+        : configurationRow;
     const referenceRow = service ? serviceInputLineageRow(lineageRow, table, service) : lineageRow;
     if (!references.has(referenceRow)) references.set(referenceRow, lineage.references(referenceRow, table));
     for (const id of references.get(referenceRow)!) {
@@ -165,7 +199,36 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
       if (seen.has(id)) continue;
       if (!await allowed(parent, application ? "READ" : service && row._id === service.workflowRunId && row.verificationAttemptBinding?.sourceAttemptId === id ? "READ" : capability, seen, undefined, epoch)) return false;
     }
-    return true;
+    if (service && table === "policyEnvelopes") {
+      const run = await read(service.workflowRunId);
+      const version = await read(service.factoryDefinitionVersionId);
+      // Read only the policy selected by the run and immutable Factory version.
+      // The full provenance traversal above still rejects foreign Missions.
+      return dependencyRead && row._id === run?.policyEnvelopeId && row._id === version?.policyEnvelopeId
+        && row.projectId === service.projectId && row.tenantId === service.tenantId;
+    }
+    if (application && table === "policyEnvelopes") {
+      if (capability !== "READ"
+        || !["enterprise.read", "enterprise.result"].includes(application.request.operation)
+        || row.projectId !== application.connection.projectId || row.tenantId !== application.connection.tenantId) return false;
+      // The fixed status/Result projection loads verifier configuration directly.
+      // Only exact run-and-version bindings in its authenticated Mission qualify.
+      return (await applicationFactoryBindings()).some(binding => binding.policyId === row._id);
+    }
+    if (!service && !application && hasAncestor && ["policies", "policyEnvelopes"].includes(table ?? "")) {
+      if (await legacyAllowed(row, table, false)) return true;
+      // A Mission grant authorizes its dependency closure, without granting
+      // direct access to shared policy resources or their administration.
+      for (const id of seen) {
+        const ancestor = await read(id);
+        const mission = lineage.tableOf(id) === "missions" ? ancestor
+          : ancestor?.missionId ? await read(ancestor.missionId) : null;
+        if (mission && mission.projectId === row.projectId && mission.tenantId === row.tenantId
+          && await allowed(mission, "READ", seen, "missions", epoch)) return true;
+      }
+      return false;
+    }
+    return await legacyAllowed(row, table, capability !== "READ");
   }
   async function assertWrite(row: Row, table: string | undefined, epoch: number) {
     if (!await allowed(row, writeCapability, new Set(), table, epoch) || epoch !== authorizationEpoch || pendingWrites) throw Error("MISSION_UNAVAILABLE");
@@ -179,6 +242,10 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
     table ??= lineage.tableOf(row._id) ?? undefined;
     if (table === "alerts" && row.type === "BUDGET_EXCEEDED" && row.agentId) {
       return { ...row, description: "Agent daily budget limit reached", metadata: undefined };
+    }
+    if (table === "activities" && row.action === "WORKFLOW_STARTED" && row.metadata) {
+      const { initialInput: _initialInput, ...metadata } = row.metadata;
+      return { ...row, metadata };
     }
     if (table !== "agents") return row;
     const start = new Date(); start.setUTCHours(0, 0, 0, 0);
@@ -292,7 +359,8 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
       if (typeof value === "string" && (key === "id" || /Ids?$/.test(key))) {
         let record;
         try { record = await read(value); } catch { continue; }
-        if (record && !await allowed(record, service ? "READ" : writeCapability, new Set(), undefined, epoch)) throw Error("MISSION_UNAVAILABLE");
+        const policyReference = ["policies", "policyEnvelopes"].includes(lineage.tableOf(value) ?? "");
+        if (record && !await allowed(record, service || policyReference ? "READ" : writeCapability, new Set(), undefined, epoch)) throw Error("MISSION_UNAVAILABLE");
       } else if (value && typeof value === "object") {
         if (Array.isArray(value)) {
           for (const item of value) await assertArguments(typeof item === "object" ? item : { id: item }, epoch);
@@ -301,11 +369,14 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
     }
   }
   const scoped: any = { ...ctx, db, [authorityDatabase]: raw, [checkArguments]: assertArguments, [serviceAuthority]: service };
+  const carry = (input: Row) => serviceClaim ? { ...input, __missionService: serviceClaim } : input;
+  if ("runMutation" in ctx) scoped.runMutation = (reference: any, input: Row) => serializedWrite(async () => {
+    pendingWrites++; invalidate("");
+    try { return await (ctx as MutationCtx).runMutation(reference, carry(input)); }
+    finally { pendingWrites--; invalidate(""); }
+  });
   if (serviceClaim) {
-    const carry = (input: Row) => ({ ...input, __missionService: serviceClaim });
-    for (const method of ["runQuery", "runMutation"] as const) if (method in ctx) {
-      scoped[method] = (reference: any, input: Row) => (ctx as any)[method](reference, carry(input));
-    }
+    if ("runQuery" in ctx) scoped.runQuery = (reference: any, input: Row) => ctx.runQuery(reference, carry(input));
     if ("scheduler" in ctx) scoped.scheduler = new Proxy(ctx.scheduler, { get(target: any, key) {
       if (key === "runAt" || key === "runAfter") return (when: any, reference: any, input: Row) => target[key](when, reference, carry(input));
       const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value;
