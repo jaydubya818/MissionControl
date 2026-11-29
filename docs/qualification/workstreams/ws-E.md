@@ -10,9 +10,36 @@ nothing was allocated, provisioned, deployed or run live. Phase 5 remains
 | --- | --- |
 | `31bea08` | `codexExecutorAdapter.ts`: platform+version digest table, platform-aware native resolver (darwin-arm64, linux-x64, linux-arm64; Node lookup order), `health()` uses the injected resolver and host target. 7 new tests |
 | `798eaad` | `docs/qualification/cloud-worker-qualification-requirements.md` |
-| this commit | this record |
+| `60d090b` | this record (first version) |
+| `a4bfb6f` | Follow-up: per-platform Codex runtime identity; remote-only Codex (`CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST`) with startup admission (`harnessStartupReadiness.ts`); one permitted registry narrowing (remote-sandbox only + container-image identity); clock-skew readiness (`controlPlaneClock.ts`, fail above 20 s incl. uncertainty, `/ready.controlPlaneClock`) |
+| `9520944` | Tests: the simulated Mac worker in `factoryAttemptWorker.test.ts` declares darwin-arm64, so Linux CI keeps exercising the admitted path |
+| this commit | doc and record update: GCP read-only discovery and the exact provisioning step |
 
-No runtime contract, schema, Convex function, gate or admission rule changed.
+No runtime contract, schema or Convex function changed. No gate was relaxed:
+local health stays mandatory for every locally capable adapter, and local
+execution still requires the host's own admitted pin.
+
+## Follow-up verification
+
+- RED first: new tests failed before implementation (codex 3, startup-readiness
+  and clock suites missing modules, composition 1; the startup suite also hit the
+  registry's strict backend rule).
+- Mac (darwin-arm64): full orchestration-server suite, 876 passed, 11 skipped,
+  0 failed. `tsc --noEmit` exit 0.
+- Linux (x64 container, same commit): 834 passed, 42 failed, 11 skipped. The 42
+  failures are the same as on this branch's earlier head in that environment
+  (Fab is macOS-only; local-repository and git tests are environment-specific).
+  **0 new failures.** Before the darwin-host test fix, 21 Codex worker tests
+  failed on Linux, which showed the darwin identity is no longer advertised there.
+- GCP: `gcloud projects list` and `gcloud billing projects describe` only.
+  Nothing was created; billing account IDs were not recorded.
+
+## Remaining dispatch gap (lead, from source)
+
+Convex eligibility requires the worker's executor runtime artifact to equal the
+known darwin worker-host executable identity, even for remote-sandbox runs.
+A Linux worker can now start but will not receive Attempts until a Convex-side
+per-platform or remote-only identity is admitted (a contract change).
 
 ## CONFIRMED
 
@@ -39,12 +66,10 @@ No runtime contract, schema, Convex function, gate or admission rule changed.
 
 ## LEADS (not verified)
 
-- A Linux control worker cannot start with Codex enabled, even for exe.dev-only
-  Attempts: `assertHarnessAdaptersReady` requires every adapter READY
-  (source reading, `index.ts`). Do not relax; qualify Linux Codex or design
-  backend-aware admission.
-- `capabilities()` advertises the darwin-arm64 runtime artifact on every host;
-  must become per-platform before any Linux pin.
+- (Addressed in `a4bfb6f`) Previously, a Linux control worker could not start
+  with Codex enabled even for exe.dev-only Attempts, and `capabilities()`
+  advertised the darwin identity on every host. Remote-only mode and
+  per-platform identity now cover both. The Convex dispatch gap above remains.
 - Whether the containment probe passes under Linux `/tmp` or in containers
   without user namespaces.
 - GitHub installation tokens are minted per publication but not recorded in a

@@ -98,22 +98,52 @@ Why neither is added to `CODEX_PINNED_NATIVE_DIGESTS`:
 
 1. No Linux containment-probe pass (`verifyWorkspacePermissionProfile`) for a
    persistent-worker host exists.
-2. `CODEX_V1_RUNTIME_ARTIFACT` is a single darwin-arm64 identity, and
-   `capabilities()` advertises it on every host. A Linux entry would make
-   `health()` READY while every `prepare()` still rejected, and the worker would
-   register a runtime artifact it does not run. Before any Linux entry: a
-   per-platform runtime artifact identity, a new Execution Profile, and a new
-   Factory Version binding.
+2. The worker now advertises a per-platform identity (follow-up below), but
+   Convex still knows only the darwin worker-host identity. Before any Linux
+   admission: a Convex-side identity for that platform, a new Execution
+   Profile, and a new Factory Version binding.
 3. Adding a host platform to admission is an owner decision (section 6).
 
-### Linux startup blocker [source]
+### Follow-up (commits `a4bfb6f`, `9520944`): identity, remote-only startup, clock skew
 
-`startServer()` calls `assertHarnessAdaptersReady` (`index.ts` ~1809/1914) on
-every registered adapter, whatever the backend. With the Codex worker enabled, a
-Linux control worker therefore refuses to start even if every Attempt would run
-on exe.dev. A Mac-independent worker needs either a qualified Linux Codex host
-runtime (sections 3 and 5) or a reviewed, backend-aware admission design. The
-gate must not be relaxed to get around this.
+- **Per-platform identity.** `capabilities().runtimeArtifact` is now
+  `codexHostRuntimeArtifact(host)`: darwin-arm64 → the frozen
+  `CODEX_V1_RUNTIME_ARTIFACT`; linux-x64/arm64 → the same identity with that
+  platform's verified digest (section 3); any other platform throws. A Linux
+  worker never advertises the darwin identity. Listing a platform digest admits
+  nothing: `prepare()` requires the host's own entry in
+  `CODEX_PINNED_NATIVE_DIGESTS` (darwin-arm64 only), so Mac evidence on Linux
+  and the Linux binary itself are both refused for local execution.
+- **Remote-only Codex.** `CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST=sha256:…`
+  builds Codex with `executionBackends: ["remote-sandbox"]` and a
+  `CONTAINER_IMAGE` identity naming that image. `prepare()` refuses all local
+  execution. The registry accepts exactly this narrowing (remote-sandbox only,
+  container-image identity, manifest admits remote-sandbox) and still rejects
+  every other mismatch. The setting is a configuration error unless the Codex
+  worker and the exe.dev remote backend are both enabled.
+- **Startup admission** (`harnessStartupReadiness.ts`, used by
+  `assertHarnessAdaptersReady`): a remote-only registration needs the worker's
+  remote-sandbox backend instead of local health. **Every adapter that can run
+  locally still needs `health()` READY.** A registration that declares
+  remote-sandbox but carries an executable identity counts as local.
+- **Clock skew** (`controlPlaneClock.ts`): at startup the worker GETs
+  `<CONVEX_URL>/version` and compares the midpoint of its own clock with the
+  HTTP `Date` header (±500 ms resolution, plus half the round trip).
+  Readiness fails with `CONTROL_PLANE_CLOCK_SKEW_EXCEEDED` when
+  |skew| + uncertainty > 20 s, and with `CONTROL_PLANE_CLOCK_UNVERIFIED` when
+  there is no or an invalid Date header, a probe error, or uncertainty above 5 s.
+  The measurement appears in `/ready` as `controlPlaneClock`. This is a
+  read-only HTTP GET, not a Convex function call.
+
+**Remaining dispatch gap [source]:** Convex eligibility
+(`convex/lib/factoryWorkerRuntime.ts`, `worker-runtime-artifact-mismatch`)
+requires the worker's executor runtime artifact to equal the known
+worker-host executable (`resolveHarnessAdapterRuntimeArtifact`, darwin identity),
+even for remote-sandbox runs. A Linux worker, whether local identity or
+remote-only, can now start, but Convex will not route Attempts to it. That is
+correct and fails closed. Closing it requires a Convex-side admission for a
+per-platform or remote-only worker identity, which is a contract change. Not
+done here.
 
 ## 4. State that lives only on the Mac today
 
@@ -183,15 +213,56 @@ repo or was obtained in this workstream.
 | Option | Fit | Evidence | Cost status |
 | --- | --- | --- | --- |
 | A. exe.dev VM per Attempt (existing) | Attempt execution only; its control loop is still on the worker host | section 1 | **Unknown**: every live record has `providerCostUsd: null`; account plan not recorded in repo |
-| B. One always-on Linux VM (e.g. GCP Compute Engine) for the control worker; Attempts on A | Full VM gives user namespaces for the Codex probe and a persistent disk for the journal and checkouts | gcloud is authenticated on the Mac with no project set (roadmap, [lead]) | **Unknown**: no project, quote or billing budget |
+| B. One always-on Linux VM (e.g. GCP Compute Engine) for the control worker; Attempts on A | Full VM gives user namespaces for the Codex probe and a persistent disk for the journal and checkouts | gcloud is authenticated on the Mac; 7 projects visible, 5 billing-linked, none dedicated (below) | **Unknown**: no dedicated project, quote or budget |
 | C. Managed container platform (Cloud Run, Fly, Railway) | Weak fit: long-running worker, persistent volume, and nested sandboxing all required | Fly CLI absent, Railway not authorized (roadmap, [lead]) | **Unknown** |
 | D. Long-lived exe.dev VM as the control worker | Reuses an existing account | No evidence for long-lived exe.dev VMs, uptime, or persistent disk | **Unknown** |
 | E. Mac under launchd | Bridge only; does not satisfy Phase 5 | Phase 2 path | **Known: no new provider spend** |
 | Vercel functions | Not suitable for long-running execution | none | n/a |
 
 **Single owner decision needed:** choose and fund one always-on Linux host for
-the control worker: provider, account/project, and a hard monthly spend cap.
+the control worker: provider, account/project, and a monthly spend cap.
 Recommended: B with Attempts on A. The decision also authorizes (in that order,
 each still gated) building the worker image (R1), adding that platform's Codex
 pin and runtime identity (R2), and one live canary. Until then Phase 5 stays NOT
 RUN.
+
+### GCP projects visible to the Mac's gcloud (read-only discovery, 2026-11-29)
+
+Ran `gcloud projects list` and `gcloud billing projects describe <id>`. I
+recorded only names and whether billing is enabled; billing account IDs are not
+recorded. Nothing was created or changed.
+
+| Project ID | Name | Billing enabled |
+| --- | --- | --- |
+| `flatratepa-staging` | flatratepa-staging | yes |
+| `relay-local-qualification` | Relay Local Qualification | yes |
+| `hermes-workspace-493120` | Hermes Workspace | yes |
+| `gen-lang-client-0426693890` | Gemini Project | yes |
+| `gen-lang-client-0702557355` | Gemini API | yes |
+| `flatratepa-production` | FlatRatePA Production | no |
+| `fairhome-backups` | Fairhome Backups | no |
+
+None of these is dedicated to Mission Control. Each billing-linked project
+belongs to another product, and reusing one would mix IAM, quotas, budgets and
+incident blast radius. **Recommendation: a new dedicated project** linked to an
+existing billing account.
+
+### Exact provisioning step (owner-authorized; NOT executed)
+
+Values in `<…>` are the owner's decision. GCP budgets **alert**; they do not
+stop spend by themselves. A true hard stop needs a budget Pub/Sub notification
+wired to disable billing, a separate reviewed step.
+
+```sh
+gcloud projects create mission-control-worker --name="Mission Control Worker"
+gcloud billing projects link mission-control-worker --billing-account=<BILLING_ACCOUNT_ID>
+gcloud billing budgets create --billing-account=<BILLING_ACCOUNT_ID> \
+  --display-name="mission-control-worker monthly cap" --budget-amount=<MONTHLY_CAP>USD \
+  --filter-projects=projects/mission-control-worker \
+  --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0
+gcloud services enable compute.googleapis.com --project=mission-control-worker
+# Then, only after R1 (image) exists: one VM with a persistent data disk for the
+# accounting journal and checkouts, no public ingress, egress per R4.
+```
+
+Cost status for every line above: **unknown** (no quote obtained).
