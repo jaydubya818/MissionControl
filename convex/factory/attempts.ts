@@ -1080,8 +1080,8 @@ export const claimInternal = internalMutation({
         executionProfile: executionProfileEvidence(run),
       },
     });
-    const trace = await ensureAttemptTrace(ctx, run);
-    await recordTraceObservation(ctx, trace, {
+    // A resumed own lease already recorded this selection; re-upserting it would rewrite history.
+    if (!resumedOwnLease) await recordTraceObservation(ctx, await ensureAttemptTrace(ctx, run), {
       idempotencyKey: `executor-selection:${run.runId}:${args.leaseId}`,
       type: "EVENT",
       name: "Executor selected",
