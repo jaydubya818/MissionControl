@@ -25,7 +25,7 @@ All branches start from `75e5a9b` (PR #251 head). Worktrees live under `~/Missio
 
 | WS | Scope | Branch / worktree | Status |
 | --- | --- | --- | --- |
-| C | Frozen to-do acceptance contract, independent browser verifier, evidence binding and staleness rejection | `ws/c-acceptance-verifier` | in progress |
+| C | Frozen to-do acceptance contract, independent browser verifier, evidence binding and staleness rejection | `ws/c-acceptance-verifier` → PR #257 | ready for primary binding (verified) |
 | D | Lease recovery, idempotency, duplicate-execution protection, cancel/restart, recovery runbook, clean-repeat procedure | `ws/d-reliability-recovery` → PR #254 | ready for integration (verified) |
 | E | Cloud worker prep: platform-bound runtime resolution, durability review, credential broker, qualification requirements | `ws/e-cloud-worker` → PR #253 | ready for integration (verified) |
 | F | MyEve/Sofie contract gap matrix, testable MC-side integration fixes, Sofie E2E qualification plan | `ws/f-myeve-integration` (base PR #250 `756fb53`) → PR #255 | ready for integration (verified) |
@@ -49,6 +49,10 @@ All branches start from `75e5a9b` (PR #251 head). Worktrees live under `~/Missio
 | #253 (E) | `31bea08` `798eaad` `60d090b` | `codexExecutorAdapter.test.ts`; full orchestration-server vitest | 30/30; 863 passed, 11 skipped, 0 failed |
 | #254 (D) | `60acd16` `1bf628a` `bae4eea` `043fa81` | `factoryAttemptWorker.test.ts`; `recoveryHardCases.test.ts` + helper tests | 41/41; 26/26 |
 | #255 (F) | `f1f5eef` `8c66111` | `sofiePermitCancelAndStatus.test.ts`; `tsc -p convex` | 18/18; exit 0 |
+| #257 (C) | `9590dd8` `d9bdc14` | `pnpm run test:todo-acceptance` (vitest + browser self-test) | 28/28; 17/17 self-test expectations incl. tampered-contract refusal and STALE/INVALID evidence rejection |
+| #254 (D) pass 2 | `ef65b00` `b444f34` | `factoryAttemptWorker.test.ts`; `recoveryHardCases.test.ts` | 46 passed + 1 expected-fail; 19 passed + 1 expected-fail |
+| #255 (F) pass 2 | `fd04040` | `sofiePermitAdmissionAuthority.test.ts` | 6/6 |
+| #256 (G+H) UI fix | `29495e1` | `OperatorControlsModal.test.tsx` (NODE_ENV=test) | 2/2 |
 | #256 (G+H) | `310e686` `86184eb` | isolation, budget, learning lifecycle, factoryLearning, operatorControls tests; `tsc -p convex` | 69/69; exit 0 |
 
 All commits use the operator Git identity with no AI trailers. Diffs reviewed for scope; none touch primary-owned files.
@@ -63,6 +67,14 @@ All commits use the operator Git identity with no AI trailers. Diffs reviewed fo
   no `projectId` when no project is selected, so that path now errors under Clerk; the UI should hide or tenant-scope the
   global control. **C2** (only `PROMOTION_RECOMMENDED` candidates become Mission plans) is a behaviour change needing owner
   acceptance.
+- **#257 acceptance contract** `contracts/todo-acceptance/v1` (34 criteria, digest
+  `sha256:f49d0d49…7bcc`). Factory Version has no acceptance-contract field, so bind contract + verifier digests on the
+  WorkOrder. No verifier implementation exists for check id `mc-todo-acceptance-browser/v1`: choose a reviewed verifier adapter
+  running `verify.mjs` from the MC checkout, or run it independently and record evidence. Accept only when
+  `check-evidence.mjs` exits 0 for the exact commit + artifact. The `verifier-selftest-fixture.html` is a verifier self-test
+  only; it must never enter mc-qualification-todo or any factory workspace.
+- **#254 pass 2** heartbeat now tolerates transport errors but stops at `confirmedFrom + lease − 2×heartbeat` (≤100 s of 120 s);
+  MC rejection/cancel still stops at once. Assumes worker↔Convex clock skew < 20 s — record skew at worker start.
 - **#253** adds no Linux digest. Computed Linux Codex 0.146.0 digests are recorded in its doc, unpinned until a Linux
   containment probe passes and the worker advertises a per-platform runtime identity.
 - **Environment:** Desktop Commander shells on the Mac export `NODE_ENV=production`; `pnpm install` then skips devDependencies.
@@ -70,12 +82,12 @@ All commits use the operator Git identity with no AI trailers. Diffs reviewed fo
 
 ## Open leads (not fixed; owners to triage)
 
-- D: lost claim response → `LOST` instead of retryable; receipt stuck `RECEIVED` after side effect; one failed heartbeat aborts
+- D: lost claim response → `LOST` after ~120 s instead of retryable (confirmed, `it.fails` kept; fix changes `claimInternal` authority); receipt stuck `RECEIVED` after side effect; one failed heartbeat aborts
   the Attempt; `deny` writes receipts before authentication; old process may run ≤20 s after operator cancel.
 - E: Linux control worker cannot start with Codex enabled (`assertHarnessAdaptersReady`) even when Attempts run remotely;
   GitHub installation tokens not recorded in any grant table. Correction: exe.dev passed final blocker qualification 2026-08-20.
-- F: WorkOrder supersession does not revoke the bound permit (`workOrders.ts:5960-6052`); possible duplicate admission receipt
-  under a new command id; poll-only progress; MyEve project fixed by env; MyEve keeps its own scheduler.
+- F: WorkOrder supersession is denied at admission (proved; downgraded to notification parity). Duplicate ADMISSION receipt under
+  a fresh command id is CONFIRMED, not fixed (needs coordinated MC + MyEve change; legitimate re-admit after policy change exists); poll-only progress; MyEve project fixed by env; MyEve keeps its own scheduler.
 - G+H: one deployment-wide worker secret lets a worker act in any project (per-project credentials needed before
   multi-project qualification); Factory Version activation lacks a frozen-baseline comparison gate; one human can propose
   and approve the same change.
@@ -85,6 +97,8 @@ All commits use the operator Git identity with no AI trailers. Diffs reviewed fo
 1. Always-on Linux host for the control worker (provider, project, hard monthly cap); costs unknown. Recommended: one VM,
    Attempts on exe.dev. (#253)
 2. Accept C2 promotion gate behaviour. (#256)
+3. Allow same-session reclaim after a lost claim response (changes claim authority). (#254)
+4. Per-project worker credentials before multi-project qualification. (#256 L1)
 
 ## Integration requirements
 
@@ -96,3 +110,4 @@ All commits use the operator Git identity with no AI trailers. Diffs reviewed fo
 
 - 09:00 — worktrees created, five workstream agents started.
 - 09:35 — D, E, F, G+H delivered and independently re-verified; C in progress.
+- 09:50 — C delivered and verified; second passes on D, F, G+H verified. All six independent PRs (#252–#257) are draft, unmerged.
