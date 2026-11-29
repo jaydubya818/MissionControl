@@ -26,10 +26,10 @@ All branches start from `75e5a9b` (PR #251 head). Worktrees live under `~/Missio
 | WS | Scope | Branch / worktree | Status |
 | --- | --- | --- | --- |
 | C | Frozen to-do acceptance contract, independent browser verifier, evidence binding and staleness rejection | `ws/c-acceptance-verifier` | in progress |
-| D | Lease recovery, idempotency, duplicate-execution protection, cancel/restart, recovery runbook, clean-repeat procedure | `ws/d-reliability-recovery` | in progress |
-| E | Cloud worker prep: platform-bound runtime resolution, durability review, credential broker, qualification requirements | `ws/e-cloud-worker` | in progress |
-| F | MyEve/Sofie contract gap matrix, testable MC-side integration fixes, Sofie E2E qualification plan | `ws/f-myeve-integration` (may re-base on PR #250) | in progress |
-| G+H | Project/repo/budget isolation tests, multi-project plan; governed-learning lifecycle tests, frozen eval workloads | `ws/gh-portfolio-learning` | in progress |
+| D | Lease recovery, idempotency, duplicate-execution protection, cancel/restart, recovery runbook, clean-repeat procedure | `ws/d-reliability-recovery` → PR #254 | ready for integration (verified) |
+| E | Cloud worker prep: platform-bound runtime resolution, durability review, credential broker, qualification requirements | `ws/e-cloud-worker` → PR #253 | ready for integration (verified) |
+| F | MyEve/Sofie contract gap matrix, testable MC-side integration fixes, Sofie E2E qualification plan | `ws/f-myeve-integration` (base PR #250 `756fb53`) → PR #255 | ready for integration (verified) |
+| G+H | Project/repo/budget isolation tests, multi-project plan; governed-learning lifecycle tests, frozen eval workloads | `ws/gh-portfolio-learning` → PR #256 | ready for integration (verified); C2 needs owner acceptance |
 | — | This record | `ws/coordination` | open |
 
 ## Reconciliation findings at handoff (read-only checks, 2026-11-29 ~09:00 CT)
@@ -42,6 +42,50 @@ All branches start from `75e5a9b` (PR #251 head). Worktrees live under `~/Missio
 | `mc-qualification-todo/main` has no branch protection | `GET /repos/.../branches/main/protection` → 404 | Primary (repository protection item) |
 | Repository record `dataClassification: PUBLIC` while the GitHub repo is private | `workspaceRepositories` row vs `gh repo view` | Primary |
 
+## Independent verification by the principal (re-run on the Mac, 2026-11-29)
+
+| PR | Commits | Re-run | Result |
+| --- | --- | --- | --- |
+| #253 (E) | `31bea08` `798eaad` `60d090b` | `codexExecutorAdapter.test.ts`; full orchestration-server vitest | 30/30; 863 passed, 11 skipped, 0 failed |
+| #254 (D) | `60acd16` `1bf628a` `bae4eea` `043fa81` | `factoryAttemptWorker.test.ts`; `recoveryHardCases.test.ts` + helper tests | 41/41; 26/26 |
+| #255 (F) | `f1f5eef` `8c66111` | `sofiePermitCancelAndStatus.test.ts`; `tsc -p convex` | 18/18; exit 0 |
+| #256 (G+H) | `310e686` `86184eb` | isolation, budget, learning lifecycle, factoryLearning, operatorControls tests; `tsc -p convex` | 69/69; exit 0 |
+
+All commits use the operator Git identity with no AI trailers. Diffs reviewed for scope; none touch primary-owned files.
+
+## Integration notes for the primary session
+
+- **#254 changes live worker behaviour.** After SIGTERM/SIGINT mid-Attempt the worker no longer reports `CANCELED`; the lease
+  expires and MC classifies the Attempt `LOST` (replacement required). Expect the interrupted Attempt to hold its slot up to
+  120 s after a restart. Evidence-write failure now reports `FAILED`. Relevant before the recovery demonstration.
+- **#255 bumps runtime contract 64→65** (two public actions). Renumber when folding into the contract-73 integration line.
+- **#256 C1** refuses unscoped `operatorControls.setMode` outside anonymous demo mode. `OperatorControlsModal.tsx` still sends
+  no `projectId` when no project is selected, so that path now errors under Clerk; the UI should hide or tenant-scope the
+  global control. **C2** (only `PROMOTION_RECOMMENDED` candidates become Mission plans) is a behaviour change needing owner
+  acceptance.
+- **#253** adds no Linux digest. Computed Linux Codex 0.146.0 digests are recorded in its doc, unpinned until a Linux
+  containment probe passes and the worker advertises a per-platform runtime identity.
+- **Environment:** Desktop Commander shells on the Mac export `NODE_ENV=production`; `pnpm install` then skips devDependencies.
+  Install with `NODE_ENV=development pnpm install --prod=false`.
+
+## Open leads (not fixed; owners to triage)
+
+- D: lost claim response → `LOST` instead of retryable; receipt stuck `RECEIVED` after side effect; one failed heartbeat aborts
+  the Attempt; `deny` writes receipts before authentication; old process may run ≤20 s after operator cancel.
+- E: Linux control worker cannot start with Codex enabled (`assertHarnessAdaptersReady`) even when Attempts run remotely;
+  GitHub installation tokens not recorded in any grant table. Correction: exe.dev passed final blocker qualification 2026-08-20.
+- F: WorkOrder supersession does not revoke the bound permit (`workOrders.ts:5960-6052`); possible duplicate admission receipt
+  under a new command id; poll-only progress; MyEve project fixed by env; MyEve keeps its own scheduler.
+- G+H: one deployment-wide worker secret lets a worker act in any project (per-project credentials needed before
+  multi-project qualification); Factory Version activation lacks a frozen-baseline comparison gate; one human can propose
+  and approve the same change.
+
+## Owner decisions surfaced (batched)
+
+1. Always-on Linux host for the control worker (provider, project, hard monthly cap); costs unknown. Recommended: one VM,
+   Attempts on exe.dev. (#253)
+2. Accept C2 promotion gate behaviour. (#256)
+
 ## Integration requirements
 
 - Each workstream PR lists overlapping files with PR #248 / #250 / the integration branch.
@@ -51,3 +95,4 @@ All branches start from `75e5a9b` (PR #251 head). Worktrees live under `~/Missio
 ## Log
 
 - 09:00 — worktrees created, five workstream agents started.
+- 09:35 — D, E, F, G+H delivered and independently re-verified; C in progress.
