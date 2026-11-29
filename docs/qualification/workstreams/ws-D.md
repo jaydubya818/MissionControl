@@ -54,18 +54,74 @@ COMPLETED/FAILED/CANCELED never renewed or claimed; late terminal report after
 expiry or after cancellation rejected with no writes; expired RUNNING lease
 requires a replacement Attempt.
 
+## Second pass (principal request): heartbeat and lost-claim leads
+
+**D-3 CONFIRMED and FIXED — one failed heartbeat aborted the Attempt.** Any
+renewal transport error set `leaseHealthy=false` and aborted at once, although
+the 120 s lease leaves room for several 20 s retries. Failing first: `tolerates
+one transient heartbeat transport failure inside the lease TTL and completes`
+→ `expected 1 to be greater than or equal to 3` (aborted after the first
+renewal).
+
+**D-4 CONFIRMED and FIXED — a hung renewal never stopped execution.** The
+interval skipped while a renewal was in flight, so a request that never
+answered let execution run past lease expiry. Failing first: `stops before
+lease expiry when a renewal call hangs without any response` → timed out (no
+stop).
+
+Fix (`execute()` in `factoryAttemptWorker.ts`): the worker records the local
+send time of the request behind the last confirmed lease (claim, heartbeat or
+`assertActive`). A transport error is retried on the next interval. A definite
+MC answer (`renewed:false`, cancellation) still stops at once. Every interval,
+even while a renewal is in flight, stops execution once
+`unconfirmedLeaseDeadline = confirmedFrom + lease − 2 × heartbeat` passes.
+Detection is therefore at most `lease − heartbeat` (100 s of 120 s) after the
+last confirmation. Since MC's expiry is at least `sentAt + lease`, the worker
+stops at least one heartbeat before the lease can expire. Terminal reports and
+`assertActive` no longer wait on a renewal once the lease is lost.
+`assertActive` (which guards push/publication) stays strict, with no tolerance.
+Safety tests: rejection stops on the first renewal; continuous transport
+failure and a hung renewal both stop before the (scaled) lease expiry with no
+terminal, push or PR; a pure test bounds the production values strictly inside
+the TTL.
+
+**D-5 CONFIRMED, NOT FIXED — a lost claim response turns the Attempt LOST.**
+Two tests, kept as `it.fails` so they flip when fixed:
+- worker: after a lost claim response the retry uses a new lease ID (`expected
+  '<new uuid>' to be '<first uuid>'`);
+- convex: `evaluateAttemptClaim` refuses the same lease ID and worker session
+  while the lease is active (`attempt-already-leased`).
+
+The fix needs MC to treat a repeated claim (same lease ID, owner, worker
+session and generation, lease active) as idempotent and return the committed
+claim. That changes claim authority semantics in `claimInternal`, including
+capacity accounting and the offline Task transition, so the owner should
+decide it. The worker would also have to keep the pending lease ID across
+ticks. With no fix, the Attempt closes as LOST about 120 s later and needs a
+governed retry. No duplicate execution is possible.
+
+Clock assumption: the margin holds while worker-to-Convex clock skew stays
+under one heartbeat (20 s). Commands enforce 30 s skew; record skew at worker
+start before live runs.
+
+Commands (second pass): before the fix, the two confirming tests (tolerance and
+hung renewal) failed as quoted above. In the same run the rejection and
+continuous-failure tests also failed, but only because the first failure never
+released its fixture gate; the rejection test passed when run alone, and the
+fixture now always releases gates. After the fix, all 5 heartbeat/TTL tests pass (3 consecutive runs).
+The two D-5 tests failed as quoted, then were marked `it.fails`.
+Full-suite results are in the Evidence table.
+
 ## LEADS (not reproduced end to end; not fixed)
 
-1. Lost claim response burns an Attempt: if `attempts.claim` commits but the
-   response is lost, the worker forgets the lease ID; after expiry the claim
-   path marks the Attempt LOST although no executor started.
-   `classifyFactoryAttemptReconciliation` has a `NOT_STARTED → RETRYABLE` case
-   that `claimInternal` does not use.
+1. Lost claim response: now CONFIRMED as D-5 above (documented, not fixed).
 2. A receipt whose action was lost after the side effect stays `RECEIVED`
    forever; no reconciler, and the worker cannot read the outcome by command id
    (current behavior pinned in the test).
-3. One failed heartbeat (any transient error) aborts the Attempt immediately,
-   although the 120 s lease allows several 20 s retries.
+3. One failed heartbeat: now FIXED as D-3. Residual: a terminal report waits on
+   an in-flight renewal while the lease is still healthy, and the Convex HTTP
+   client has no request timeout, so a hung call can stall that worker slot
+   (no writes happen, MC still fences).
 4. `deny` writes a receipt before authentication: unauthenticated callers can
    add unbounded DENIED rows and pre-occupy a guessable command id
    (security/abuse lead for the security workstream).
@@ -89,6 +145,9 @@ requires a replacement Attempt.
 | `pnpm exec tsc --noEmit -p convex` | exit 0 |
 | `pnpm exec vitest run scripts/lib/recovery-scenario.test.mjs` | 7 passed |
 | `node scripts/check-factory-docs.mjs`, `node scripts/check-repository-secrets.mjs` | PASS |
+| Second pass: `apps/orchestration-server: pnpm exec vitest run` | 863 passed, 1 expected fail (D-5), 11 skipped, 0 failed |
+| Second pass: `apps/orchestration-server: pnpm exec tsc --noEmit` | exit 0 |
+| Second pass: `vitest run convex/__tests__/recoveryHardCases.test.ts` | 19 passed, 1 expected fail (D-5) |
 
 Environment note: the shared worktree install skipped devDependencies
 (`NODE_ENV=production`); this worktree was reinstalled with

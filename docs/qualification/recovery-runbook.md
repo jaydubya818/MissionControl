@@ -15,7 +15,7 @@ Companion records: [roadmap](autonomous-factory-roadmap.md),
 | --- | --- | --- |
 | Worker identity | `convex/workspaceHostBindings.ts`, `factoryHostReporter.ts` | Stable worker ID; new session per process start; server increments generation on session change |
 | Attempt lease (acquire) | `factory/attempts.ts` `claimInternal`, `lib/factoryAttempt.ts` `evaluateAttemptClaim` | Claimable only PENDING/RUNNING with no active lease; 15–120 s; worker capacity counted server-side across sessions |
-| Lease renew | `renewInternal`, `renewAttemptLease` | Exact lease ID + owner + worker/session/generation, unexpired, Attempt RUNNING, no cancellation, registration current |
+| Lease renew | `renewInternal`, `renewAttemptLease`; worker `execute()` heartbeat | Exact lease ID + owner + worker/session/generation, unexpired, Attempt RUNNING, no cancellation, registration current. Worker: a rejection stops at once; transport errors/hangs are retried only until `confirmedFrom + lease − 2 × heartbeat` (stop ≥ 20 s before expiry) |
 | Lease expiry / reclaim | `factoryAttemptRequiresReplacementOnClaim`, `failLostAttempt` | An expired RUNNING lease is never handed to a new executor: next claim marks the Attempt FAILED with `runtimeDisposition: LOST` and requires a replacement Attempt (remote backends: `RETRYABLE_INFRA`) |
 | Report / publication fencing | `reportInternal`, `authorizePublicationInternal` | Require the active matching lease and current registration; a terminal report clears the lease |
 | Cancellation | `workflowRuns.requestCancellation` | Factory Attempts become CANCELED immediately with the lease cleared; the worker learns through renewal (`cancellation-requested` / `attempt-not-running`); refused once publication is authorized |
