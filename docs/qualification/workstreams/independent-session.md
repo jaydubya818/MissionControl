@@ -57,7 +57,25 @@ All branches start from `75e5a9b` (PR #251 head). Worktrees live under `~/Missio
 
 All commits use the operator Git identity with no AI trailers. Diffs reviewed for scope; none touch primary-owned files.
 
+### Second wave (owner-approved decisions), re-verified on the Mac
+
+| PR | Commits | Change | Re-run |
+| --- | --- | --- | --- |
+| #254 (D) | `86c7711` `fc26c33` `eb813ce` `ad21041` | D-5 own-lease reclaim after lost claim response (same worker/session/lease/generation, unexpired, nothing ran; replay returns same lease; reclaim no longer rewrites the executor trace) | recovery + `ownLeaseReclaim` 48/48; worker 47/47; `tsc -p convex` 0 |
+| #256 (G+H) | `c58b075` | Opt-in `MISSION_CONTROL_SERVICE_BINDINGS` (project/repository binding per service id; malformed → refuse all; unset → legacy) | 163/163; `tsc -p convex` 0 |
+| #253 (E) | `a4bfb6f` `9520944` `44ae58a` | Per-platform Codex identity; remote-only startup via `CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST` (exe.dev only); clock-skew readiness (>20 s or unmeasurable → not ready) | orchestration-server 876 passed, 11 skipped; tsc 0 |
+
 ## Integration notes for the primary session
+
+- **#253 clock-skew readiness is fail-closed:** after integration a worker that cannot reach `GET <CONVEX_URL>/version` will not
+  become ready. Convex still routes Attempts only to the darwin identity, so a Linux/remote-only worker starts but receives no
+  work until the identity contract accepts it (contract change, not done).
+- **#256 binding** is inert until `MISSION_CONTROL_SERVICE_BINDINGS` is set; the deployment still supports one service id/secret,
+  so per-project secrets need multi-identity support first.
+- **Cloud host:** owner approved one always-on Linux host; provisioning by the independent session was blocked by an execution
+  safety check and not attempted another way. 5 billing-linked GCP projects exist, none dedicated to Mission Control; the exact
+  create-project + budget commands are in `cloud-worker-qualification-requirements.md` (budgets alert only, they do not cap).
+
 
 - **#254 changes live worker behaviour.** After SIGTERM/SIGINT mid-Attempt the worker no longer reports `CANCELED`; the lease
   expires and MC classifies the Attempt `LOST` (replacement required). Expect the interrupted Attempt to hold its slot up to
@@ -125,4 +143,5 @@ Recording the approval in Mission Control remains the primary session's action t
 
 - 09:00 — worktrees created, five workstream agents started.
 - 09:35 — D, E, F, G+H delivered and independently re-verified; C in progress.
+- 10:30 — second wave (D-5 reclaim, service binding, Linux worker prerequisites) delivered and verified.
 - 09:50 — C delivered and verified; second passes on D, F, G+H verified. All six independent PRs (#252–#257) are draft, unmerged.
