@@ -36,7 +36,7 @@ The patched MCP SDK identity is pinned to 1.32.2 in both host and control-plane 
 
 The combined tree passes workspace-wide typecheck and all workspace tests, including 1,836 backend tests and 848 orchestration tests (11 existing skips). The orchestration server builds and passes its real startup check. Production and all-dependency security audits, the authorization ratchet, repository secret scan and factory documentation checks pass.
 
-A real loopback MCP client/server test using FastMCP 3.33.0, MCP SDK 1.32.2 and Zod 4.6.6 preserves object schema constraints, completes a valid tool call, and rejects invalid input before tool execution. MCP SDK 1.32.2 declares support for `@hono/node-server` 1.x or 2.x; FastMCP declares Zod 4 support. Node 20.18.1 matches the patched Undici engine requirement. These local checks do not close the real Clerk release evidence above.
+Before the optional CLI was retired, a real loopback FastMCP 3.33.0 / MCP SDK 1.32.2 / Zod 4.6.6 compatibility check passed. That is historical evidence, not a check of the current dependency graph. FastMCP and its Undici dependency are no longer shipped by this candidate. The current graph passes all workspace tests, server build/start and required security gates after retirement. The orchestration server declares Node 20.18.1 as its supported minimum; the hosted typecheck/startup job tests that version. The separately contained Fab executor requires Node 24, and its unit/system qualification jobs retain Node 24. These checks do not close the real Clerk release evidence above.
 
 ## Retired optional development dependency
 
