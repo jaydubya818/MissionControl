@@ -7,6 +7,7 @@
   },
   "include": [
     "src/**/*",
+    "../../convex/auth.config.ts",
     "../../convex/lib/**/*.ts",
     "../../convex/capabilityPolicy.ts",
     "../../convex/factory/incidentControls.ts",

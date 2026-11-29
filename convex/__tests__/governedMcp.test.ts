@@ -77,6 +77,7 @@ describe("governed MCP control-plane identity", () => {
 });
 
  it.each([qualificationFixtureToolVersionSnapshot(implementationDigest), context7ToolVersionSnapshot()])("binds new snapshots to the patched SDK and rejects old qualification identity", snapshot => {
-   expect(snapshot.sdk.version).toBe("1.31.0");
-   expect(mcpToolVersionIssues({ ...snapshot, sdk: { ...snapshot.sdk, version: "1.26.0" } })).toContain("tool-version-substituted");
+   expect(snapshot.sdk.version).toBe("1.32.2");
+   for (const version of ["1.26.0", "1.31.0"])
+     expect(mcpToolVersionIssues({ ...snapshot, sdk: { ...snapshot.sdk, version } })).toContain("tool-version-substituted");
  });
