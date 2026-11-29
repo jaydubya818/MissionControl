@@ -31,13 +31,13 @@ CONFIRMED = cited to file:line on the named commit (and reproduced by a test whe
 | Reconciliation | Lost submission acks reconciled by `enterprise.inspect`, not by resending; controls by pull + acknowledge. | MC `convex/sofieEnterprise.ts:91-102`; `convex/sofieExecutionPermitState.ts:194-217` | CONFIRMED (exists) |
 | Reconciliation | MyEve cannot see that its permit's Plan or WorkOrder revision is no longer current except via a failed admission. | MC `convex/lib/executionPermitAuthority.ts:53-61` (checked only at admission) | CONFIRMED — **fixed** (`planCurrent`, `revisionCurrent`) |
 | Cancellation MC→MyEve | Owner revoke and Plan supersede/reject/replace issue a permit control (fence). | MC `convex/lib/permitLifecycle.ts:17-30`; `convex/missions.ts:1064,1144,1301`; `convex/sofieExecutionPermitState.ts:64-71` | CONFIRMED (exists) |
-| Cancellation MC→MyEve | WorkOrder supersession and revision change do **not** revoke bound permits or issue a control; MyEve learns only when its next admission fails. No Mission cancel mutation exists on this line. | MC `convex/workOrders.ts:5960-6052` (no permit call); the three `missions.ts` sites and owner `revoke` are the only `revokePermit` callers | CONFIRMED (cited); not fixed |
+| Cancellation MC→MyEve | WorkOrder supersession and revision change do not revoke bound permits or issue a control. **Not an authority gap:** the service admission path denies SUPERSEDED/CANCELED WorkOrders and any applied revision change before writing a receipt (`convex/lib/executionPermitAuthority.ts:59,72`). Remaining gap is notification parity with Plan supersession (MyEve is not told; it can now detect it with `readStatus`). No Mission cancel mutation exists on this line. | MC `convex/workOrders.ts:5960-6052`; test `sofiePermitAdmissionAuthority.test.ts` (3 cases) | Authority: DISPROVED by test (downgraded). Notification: CONFIRMED, not fixed |
 | Cancellation MyEve→MC | No endpoint: the connection-only capability allow-list was read/ack only. | MC `convex/lib/executionPermitAuthority.ts:95` | CONFIRMED (test RED) — **fixed** (`requestCancel`) |
 | Approval communication | Prepared permit requests return `OWNER_APPROVAL_REQUIRED`; owner approves in MC UI or the hosted confirmation bridge; `needsYou` in `enterprise.read`. No push of pending approvals to MyEve. | MC `convex/sofieExecutionPermitState.ts:151-174`; `convex/sofieConfirmations.ts:18-29`; `convex/sofieEnterprise.ts:168` | CONFIRMED (exists); push: LEAD |
 | Artifact / evidence | MC pulls MyEve's Result and verifies it against permit and pins; MyEve reads MC's scoped canonical Result. | MC `convex/sofieFactoryResults.ts:11-35`; `convex/sofieEnterprise.ts:89-90` | CONFIRMED (exists) |
 | Artifact / evidence | No branch/worktree/commit readback in the status projection (handoff id/outcome only). | MC `convex/sofieEnterprise.ts:160-162` | CONFIRMED (read path); Result path: LEAD |
 | Mission correlation | Durable: intent key → proposal → `missionId`; permit unique by `(connection, intentKey)` and by binding. | MC `convex/sofieEnterprise.ts:107,126`; `convex/sofieExecutionPermitState.ts:28-40` | CONFIRMED (exists) |
-| Mission correlation | MyEve uses a fresh random `commandId` per call; MC keys admission receipts by `(connection, commandId)` with no per-permit uniqueness, so an admission retried under a new id yields another ADMISSION receipt. | MyEve `apps/eve/lib/missioncontrol/admit-execution.ts:34,36`, `consumer.ts:33,38`, `owner-reconciliation.ts:31`; MC `convex/sofieExecutionPermitState.ts:90,99-105` | Random ids: CONFIRMED. Double-dispatch consequence: LEAD |
+| Mission correlation | MyEve uses a fresh random `commandId` per call; MC keys admission receipts by `(connection, commandId)` with no per-permit uniqueness, so an admission retried under a new id yields another ADMISSION receipt. | MyEve `apps/eve/lib/missioncontrol/admit-execution.ts:34,36`, `consumer.ts:33,38`, `owner-reconciliation.ts:31`; MC `convex/sofieExecutionPermitState.ts:90,99-105` | Random ids: CONFIRMED. Second concurrently live ADMISSION receipt for one permit under a fresh id: CONFIRMED by test (characterization, not fixed). Actual double dispatch in MyEve: LEAD |
 | Single agent per permit | Permit binds one WorkOrder and one Work tuple. | MC `convex/schema.ts:2065-2071` | CONFIRMED |
 | Single scheduler | MyEve keeps its own Work claim/lease/heartbeat loop and `FactoryWorkDriver`. | MyEve `apps/eve/lib/engineering/worker.ts:51-53`, `factory-work-driver.ts:33` | Code CONFIRMED; boundary conflict: LEAD |
 | Resume / handoff | No in-place resume or agent-to-agent handoff in the permit protocol. | absence in `convex/sofieExecutionPermitState.ts` | LEAD |
@@ -66,6 +66,19 @@ Not changed: any gate, admission, approval or permit check; `inspect` only reuse
 | `pnpm run security:authorization` | PASS, no new unauthorized public functions |
 | `pnpm run docs:factory-check` | PASS |
 
+### Second pass (tests only, no production code change)
+
+`convex/__tests__/sofiePermitAdmissionAuthority.test.ts` drives `authorizeAdmission` with a real HMAC envelope:
+- SUPERSEDED WorkOrder, CANCELED WorkOrder, applied revision change → `MISSIONCONTROL_PERMIT_DENIED`, no receipt
+  written (3 tests). The supersession lead is downgraded from authority gap to notification parity.
+- Same command id replays without a new receipt.
+- Characterization: a fresh command id gets a second live receipt (open defect, documented in the test).
+- Stubbed in these tests: connection/enrollment lookup and `requireCapabilityAdmission` (policy always admits), so
+  whether the capability policy layer independently blocks the second admission is not exercised.
+
+Re-run: 16 Sofie/permit test files, 158 passed, 0 failed; `tsc -p convex/tsconfig.json --noEmit` exit 0;
+runtime contract guard PASS (v65, unchanged).
+
 Tests use real HMAC envelope authentication and real `MC_SOFIE_INSTALLED_ORIGINS` / `MC_SOFIE_CONNECTION_SECRETS`
 parsing against an in-memory database; no deployment, network or model was touched.
 
@@ -86,11 +99,13 @@ In `apps/eve/lib/missioncontrol/installed-client.ts` (`b41fcf33`):
 
 ## Open items / leads (not fixed)
 
-1. WorkOrder supersession / revision should revoke bound permits (`revokePermit(..., 'disable_new')` from
-   `supersedeWorkOrder` and revision application). Not done here: `workOrders.ts` runs under the mission-scoped
-   database filter and its write authority for permit rows needs its own tests.
-2. Per-permit admission uniqueness (or a caller-supplied admission correlation id) so a retried admission cannot
-   yield two live receipts. Needs a reproduction against `requireCapabilityAdmission` first.
+1. Notification parity only (authority already holds, see second pass): WorkOrder supersession / revision could
+   issue a `disable_new` control like Plan supersession. Low priority now that `readStatus` exposes it.
+2. CONFIRMED, not fixed: a fresh command id obtains a second concurrently live ADMISSION receipt for one permit.
+   A per-permit live-receipt rule was tried and reverted: `scripts/qualification/installed-permit-convex.mjs:61-77`
+   legitimately re-admits under a fresh id within the receipt lifetime after a policy epoch change. Fix design:
+   MyEve persists and reuses its admission command id across retries (replay path), and MC denies a second live
+   receipt unless the prior one was issued under a superseded policy epoch. Coordinated MC + MyEve change.
 3. Event push for progress (today poll-only); pending-approval notification to MyEve.
 4. Project discovery instead of `MYEVE_MISSIONCONTROL_PROJECT_ID`.
 5. MyEve's own Work scheduler vs MC single-scheduler boundary: decide which side owns claim/lease for MC-bound Work.
