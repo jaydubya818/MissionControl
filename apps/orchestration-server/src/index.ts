@@ -501,8 +501,10 @@ async function runTick(): Promise<any> {
           id: a._id,
           name: a.name,
           role: a.role,
+          status: a.status,
+          allowedTaskTypes: a.allowedTaskTypes ?? [],
           capabilities: a.allowedTaskTypes ?? [],
-          currentTaskCount:
+          activeTaskCount:
             (allTasks ?? []).filter(
               (t: any) =>
                 t.assigneeIds?.includes(a._id) &&
