@@ -1867,7 +1867,9 @@ describe("Fab governed golden path using the canonical MC worker", () => {
   });
 
   // Lease 1 s, heartbeat 50 ms: the same rules as production (120 s / 20 s), scaled.
-  const FIXTURE_LEASE = { leaseDurationMs: 1_000, heartbeatIntervalMs: 50 };
+  // Same heartbeat-to-lease ratio as production (20 s / 120 s). A tighter ratio
+  // left a 50 ms margin that ordinary CI timer jitter could exceed.
+  const FIXTURE_LEASE = { leaseDurationMs: 1_200, heartbeatIntervalMs: 200 };
   async function heartbeatFixture(outcomeAfterStart: (call: number) => "ok" | "throw" | "reject" | "hang") {
     let open = false;
     let renewalsAfterStart = 0;
@@ -1882,7 +1884,20 @@ describe("Fab governed golden path using the canonical MC worker", () => {
       renewOutcome: () => { if (!open) return "ok"; renewalsAfterStart += 1; return outcomeAfterStart(renewalsAfterStart); },
     });
     await executionStarted;
-    return { f, release, renewalsAfterStart: () => renewalsAfterStart, startedAt: () => startedAt };
+    // Record the exact instant the worker gives up its lease (lastError is set
+    // synchronously with the abort), instead of when the test's poll notices it.
+    let leaseLostAt: number | undefined;
+    const worker = f.worker as any;
+    let lastError = worker.lastError;
+    Object.defineProperty(worker, "lastError", {
+      configurable: true,
+      get: () => lastError,
+      set: (value) => {
+        if (leaseLostAt === undefined && /lease|authority|renewal/i.test(value ?? "")) leaseLostAt = Date.now();
+        lastError = value;
+      },
+    });
+    return { f, release, renewalsAfterStart: () => renewalsAfterStart, startedAt: () => startedAt, stoppedAfter: () => leaseLostAt! - startedAt };
   }
   const leaseLost = (f: Awaited<ReturnType<typeof runFixture>>) => /lease|authority|renewal/i.test(f.worker.status().lastError ?? "");
 
@@ -1898,8 +1913,7 @@ describe("Fab governed golden path using the canonical MC worker", () => {
   it("still stops execution before lease expiry when renewal stays unconfirmed", async () => {
     const h = await heartbeatFixture(() => "throw");
     await waitForWorker(() => expect(leaseLost(h.f)).toBe(true));
-    const stoppedAfter = Date.now() - h.startedAt();
-    expect(stoppedAfter).toBeLessThan(FIXTURE_LEASE.leaseDurationMs);
+    expect(h.stoppedAfter()).toBeLessThan(FIXTURE_LEASE.leaseDurationMs);
     h.release();
     await waitForWorker(() => expect(h.f.worker.status().failedCount).toBe(1));
     expect(h.f.reports.filter((packet) => packet.terminal)).toEqual([]);
@@ -1922,7 +1936,7 @@ describe("Fab governed golden path using the canonical MC worker", () => {
   it("stops before lease expiry when a renewal call hangs without any response", async () => {
     const h = await heartbeatFixture(() => "hang");
     await waitForWorker(() => expect(leaseLost(h.f)).toBe(true));
-    expect(Date.now() - h.startedAt()).toBeLessThan(FIXTURE_LEASE.leaseDurationMs);
+    expect(h.stoppedAfter()).toBeLessThan(FIXTURE_LEASE.leaseDurationMs);
     h.release();
     await waitForWorker(() => expect(h.f.worker.status().failedCount).toBe(1));
     expect(h.f.reports.filter((packet) => packet.terminal)).toEqual([]);
