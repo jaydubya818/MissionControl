@@ -1,7 +1,7 @@
 import { loadActiveFactoryWorkerRuns } from "../lib/factoryWorkerCapacity";
 import { assertCapabilityWorkAuthority, capabilityWorkRestriction } from '../lib/capabilityWorkControl';
 import { reconcileFabObservedCost } from "../lib/fabCostPersistence";
-import { serviceInternalMutation, serviceInternalQuery, serviceInternalAction } from "../lib/missionScopedFunctions";
+import { serviceInternalMutation, serviceInternalQuery, serviceInternalAction, missionAuthorityDatabase } from "../lib/missionScopedFunctions";
 import { serviceAttemptEffects } from "../lib/missionServiceAuthority";
 import { assertEnterpriseAttemptExecution } from "../lib/enterpriseAttemptAccounting";
 import { resolveCurrentAttemptExecutionProfile, executionProfileProjectionFromFactoryVersion, hasAnyExecutionProfileBinding } from "../lib/attemptExecutionProfile";
@@ -706,7 +706,10 @@ export const claimInternal = serviceInternalMutation(["attempts.claim", "verific
     // worker and session may take back that lease only if nothing ran under it.
     const ownLeaseRetry = isOwnActiveLeaseRetry({ lease: run.lease, leaseId: args.leaseId, ownerId: args.ownerId,
       workerId: args.workerId, workerSessionId: args.workerSessionId, now });
-    const executionEvidence = ownLeaseRetry ? await factoryLeaseHasExecutionEvidence(ctx, run) : undefined;
+    // Enforcement input, reduced to a boolean: read it through the authoritative
+    // database so evidence linked outside the service's Mission view still counts.
+    const executionEvidence = ownLeaseRetry
+      ? await factoryLeaseHasExecutionEvidence({ db: missionAuthorityDatabase(ctx) }, run) : undefined;
     if (host.workerRuntime && !args.workerId && !args.workerSessionId) {
       return { claimed: false as const, reason: "worker-session-identity-required" };
     }

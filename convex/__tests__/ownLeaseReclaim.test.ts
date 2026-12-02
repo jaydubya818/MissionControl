@@ -2,6 +2,8 @@ import "./support/domainFunctions.fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CODEX_V1_HARNESS_MANIFEST, CODEX_V1_RUNTIME_ARTIFACT, harnessCapabilityManifestDigest, harnessRuntimeArtifactDigest } from "@mission-control/workflow-engine";
 import { claimInternal } from "../factory/attempts";
+import { missionScopedContext } from "../lib/missionScopedFunctions";
+import { serviceAttemptEffects } from "../lib/missionServiceAuthority";
 import { computeCanonicalHash } from "../lib/genomeHash";
 import { exactModelRouteDigest, exactModelRouteQualificationSnapshot, exactModelRouteSnapshot, modelRouteQualificationDigest } from "../lib/modelRouteAdmission";
 
@@ -83,6 +85,7 @@ function fixture() {
   const writes: Array<{ kind: string; table?: string; id: string }> = [];
   const find = (id: string) => Object.values(tables).flat().find((row) => row._id === id);
   const db = {
+    normalizeId: (table: string, id: string) => (tables[table] ?? []).some((row) => row._id === id) ? id : null,
     get: async (id: string) => structuredClone(find(id) ?? null),
     insert: async (table: string, value: Row) => {
       const id = value._id ?? `${table}-${++sequence}`;
@@ -113,6 +116,7 @@ function fixture() {
         unique: async () => structuredClone(rows[0] ?? null),
         collect: async () => structuredClone(rows),
         take: async (count: number) => structuredClone(rows.slice(0, count)),
+        [Symbol.asyncIterator]: async function* () { yield* structuredClone(rows); },
       };
       return query;
     },
@@ -120,10 +124,10 @@ function fixture() {
   const scheduled: unknown[] = [];
   const ctx = { db, runMutation: async () => undefined,
     scheduler: { runAfter: async (...args: unknown[]) => { scheduled.push(args); }, runAt: async () => undefined } };
-  const claim = (args: Partial<{ leaseId: string; workerSessionId: string; workerId: string }> = {}) =>
-    (claimInternal as any)._handler(ctx, { workflowRunId: "attempt-1", ownerId: "service-1", leaseDurationMs: LEASE_MS,
+  const claim = (args: Partial<{ leaseId: string; workerSessionId: string; workerId: string }> = {}, handlerCtx: any = ctx) =>
+    (claimInternal as any)._handler(handlerCtx, { workflowRunId: "attempt-1", ownerId: "service-1", leaseDurationMs: LEASE_MS,
       requiredAttemptPurpose: "IMPLEMENTATION", leaseId: "lease-a", workerId: "worker-1", workerSessionId: "session-1", ...args });
-  return { db, tables, writes, claim, run: () => find("attempt-1")!, scheduled };
+  return { db, ctx, tables, writes, claim, run: () => find("attempt-1")!, scheduled };
 }
 
 /** First claim commits; its response is then "lost" (the caller never sees it). */
@@ -203,5 +207,102 @@ describe("own-lease reclaim through the real claimInternal mutation (D-5)", () =
     expect(await f.claim()).toMatchObject({ claimed: false, reason: "worker-lease-lost-new-attempt-required", disposition: "LOST" });
     expect(f.run()).toMatchObject({ status: "FAILED", runtimeDisposition: "LOST" });
     expect(f.run().lease).toBeUndefined();
+  });
+});
+
+/**
+ * Production runs claimInternal under the delegated service's Mission-scoped
+ * database (serviceCommands.claimFactoryAttempt). The domain fixture omits that
+ * view, so these cases install the real one around the same handler. Rows in a
+ * second Mission/Work Order are invisible to that view; capacity and own-lease
+ * reclaim evidence must still see them.
+ */
+function serviceScoped(f: ReturnType<typeof fixture>) {
+  const scope = { tenantId: "tenant-1", projectId: "project-1" };
+  f.tables.tenants = [{ _id: "tenant-1", active: true }];
+  f.tables.projects = [{ _id: "project-1", tenantId: "tenant-1" }];
+  f.tables.missions = ["mission-1", "mission-2"].map((_id) => ({ _id, ...scope, ownerOperatorId: "operator-1" }));
+  Object.assign(f.run(), { missionId: "mission-1" });
+  Object.assign(f.tables.workOrders[0], { missionId: "mission-1" });
+  f.tables.workOrders.push({ _id: "work-order-2", ...scope, missionId: "mission-2", repositoryId: "repository-1",
+    currentRevisionNumber: 1, currentExecutionRunId: "attempt-2" });
+  const service = { ...scope, ownerOperatorId: "operator-1", missionId: "mission-1", workOrderId: "work-order-1",
+    workflowRunId: "attempt-1", factoryDefinitionVersionId: "version-1",
+    allowedEffects: serviceAttemptEffects["attempts.claim"], dependencyHandoffIds: [] };
+  // One fresh scoped context per transaction, as in production.
+  const scoped = () => missionScopedContext({ ...f.ctx, auth: { getUserIdentity: async () => null } } as any,
+    "OWNER", service as any);
+  const foreignAttempt = (lease?: Row) => ({ _id: "attempt-2", runId: "run-2", ...scope, missionId: "mission-2",
+    workOrderId: "work-order-2", repositoryId: "repository-1", status: "RUNNING", lease });
+  return { scoped, foreignAttempt, claim: (args = {}) => f.claim(args, scoped()) };
+}
+
+describe("claimInternal under the delegated service's Mission-scoped database", () => {
+  it("claims through the scoped view when nothing else occupies the worker (control)", async () => {
+    const f = fixture();
+    const s = serviceScoped(f);
+    expect(await s.claim()).toMatchObject({ claimed: true, lease: { leaseId: "lease-a", workerId: "worker-1" } });
+    expect(capacityInputs).toEqual([0]);
+  });
+
+  it("counts a worker lease held by an Attempt in another Mission toward capacity", async () => {
+    const f = fixture();
+    const s = serviceScoped(f);
+    const now = Date.now();
+    f.tables.workflowRuns.push(s.foreignAttempt({ leaseId: "lease-other", ownerId: "service-1", workerId: "worker-1",
+      workerSessionId: "session-1", workerGeneration: 1, claimedAt: now, heartbeatAt: now, expiresAt: now + LEASE_MS }));
+    // Precondition: the service's filtered view hides the foreign Attempt.
+    const visible = await s.scoped().db.query("workflowRuns")
+      .withIndex("by_status", (q: any) => q.eq("status", "RUNNING")).collect();
+    expect(visible.map((run: Row) => run._id)).not.toContain("attempt-2");
+    const before = f.writes.length;
+    expect(await s.claim()).toEqual({ claimed: false, reason: "worker-capacity-exhausted" });
+    expect(capacityInputs).toEqual([1]);
+    expect(f.writes.slice(before)).toEqual([]);
+    expect(f.run().lease).toBeUndefined();
+  });
+
+  it.each([
+    ["a run event linked to another Mission's verification", (f: ReturnType<typeof fixture>) => {
+      (f.tables.verificationRuns ??= []).push({ _id: "verification-run-2", tenantId: "tenant-1", projectId: "project-1",
+        workflowRunId: "attempt-2" });
+      (f.tables.runEvents ??= []).push({ _id: "event-hidden", tenantId: "tenant-1", projectId: "project-1",
+        workflowRunId: "attempt-1", verificationRunId: "verification-run-2", idempotencyKey: "factory:run-1:executor:1",
+        _creationTime: Date.now() });
+      return "runEvents";
+    }],
+    ["an artifact produced by another Mission's event", (f: ReturnType<typeof fixture>) => {
+      (f.tables.runEvents ??= []).push({ _id: "event-2", tenantId: "tenant-1", projectId: "project-1",
+        workflowRunId: "attempt-2", _creationTime: 0 });
+      (f.tables.runArtifacts ??= []).push({ _id: "artifact-hidden", tenantId: "tenant-1", projectId: "project-1",
+        workflowRunId: "attempt-1", producingEventId: "event-2", idempotencyKey: "factory:run-1:lease-a:sandbox",
+        _creationTime: Date.now() });
+      return "runArtifacts";
+    }],
+  ])("refuses own-lease reclaim when %s is hidden from the scoped view", async (_name, record) => {
+    const f = fixture();
+    const s = serviceScoped(f);
+    expect(await s.claim()).toMatchObject({ claimed: true, lease: { leaseId: "lease-a" } });
+    f.tables.workflowRuns.push(s.foreignAttempt());
+    const table = record(f);
+    // Precondition: the service's filtered view hides the execution evidence.
+    const visible = await s.scoped().db.query(table)
+      .withIndex("by_run", (q: any) => q.eq("workflowRunId", "attempt-1")).collect();
+    expect(visible.map((row: Row) => row._id)).not.toContain(table === "runEvents" ? "event-hidden" : "artifact-hidden");
+    const lease = structuredClone(f.run().lease);
+    const before = f.writes.length;
+    expect(await s.claim()).toEqual({ claimed: false, reason: "attempt-already-leased" });
+    expect(f.writes.slice(before)).toEqual([]);
+    expect(f.run().lease).toEqual(lease);
+  });
+
+  it("still resumes its own lease through the scoped view when nothing ran under it (control)", async () => {
+    const f = fixture();
+    const s = serviceScoped(f);
+    const first = await s.claim();
+    expect(first).toMatchObject({ claimed: true });
+    const before = f.writes.length;
+    expect(await s.claim()).toMatchObject({ claimed: true, reclaimed: false, lease: first.lease });
+    expect(f.writes.slice(before)).toEqual([]);
   });
 });
