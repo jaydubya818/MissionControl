@@ -468,6 +468,8 @@ export function evaluateAttemptClaim(input: {
   worker?: FactoryAttemptWorkerIdentity;
   leaseDurationMs: number;
   now: number;
+  /** Only `false` (proven: nothing ran beyond the claim) permits an own-lease reclaim. */
+  executionEvidence?: boolean;
 }) {
   if (!Number.isSafeInteger(input.leaseDurationMs)
     || input.leaseDurationMs < MIN_FACTORY_LEASE_MS
@@ -487,6 +489,13 @@ export function evaluateAttemptClaim(input: {
     return { ok: false as const, reason: "attempt-not-claimable" };
   }
   if (input.lease && input.lease.expiresAt > input.now) {
+    // A worker whose claim response was lost may take back the exact lease MC
+    // committed to it (owner-approved D-5): never a new or extended lease.
+    if (input.status === "RUNNING" && input.executionEvidence === false
+      && isOwnActiveLeaseRetry({ ...input, workerId: input.worker?.workerId, workerSessionId: input.worker?.sessionId })
+      && input.worker?.generation === input.lease.workerGeneration) {
+      return { ok: true as const, reclaimed: false, resumed: true as const, lease: input.lease };
+    }
     return { ok: false as const, reason: "attempt-already-leased" };
   }
   const claimedAt = input.lease?.claimedAt ?? input.now;
@@ -504,6 +513,44 @@ export function evaluateAttemptClaim(input: {
       expiresAt: input.now + input.leaseDurationMs,
     },
   };
+}
+
+/** Same live lease, owner, worker and worker session as the committed claim. */
+export function isOwnActiveLeaseRetry(input: {
+  lease?: AttemptLease;
+  leaseId: string;
+  ownerId: string;
+  workerId?: string;
+  workerSessionId?: string;
+  now: number;
+}) {
+  return Boolean(input.lease
+    && input.lease.expiresAt > input.now
+    && input.lease.leaseId === input.leaseId
+    && input.lease.ownerId === input.ownerId
+    && input.lease.workerId && input.lease.workerId === input.workerId
+    && input.lease.workerSessionId && input.lease.workerSessionId === input.workerSessionId);
+}
+
+/**
+ * Whether anything happened under the current lease beyond MC's own claim
+ * record: a renewal, any other run event or any artifact since the claim.
+ * Fails closed (true) without a lease.
+ */
+export async function factoryLeaseHasExecutionEvidence(
+  ctx: { db: any },
+  run: { _id: any; runId: string; lease?: AttemptLease },
+) {
+  const lease = run.lease;
+  if (!lease) return true;
+  if (lease.heartbeatAt !== lease.claimedAt) return true;
+  const claimKey = `factory-lease:${run.runId}:${lease.leaseId}:claimed`;
+  const [events, artifacts] = await Promise.all([
+    ctx.db.query("runEvents").withIndex("by_run", (q: any) => q.eq("workflowRunId", run._id)).collect(),
+    ctx.db.query("runArtifacts").withIndex("by_run", (q: any) => q.eq("workflowRunId", run._id)).collect(),
+  ]);
+  return events.some((event: any) => event.idempotencyKey !== claimKey && event._creationTime >= lease.claimedAt)
+    || artifacts.some((artifact: any) => artifact._creationTime >= lease.claimedAt);
 }
 
 export function renewAttemptLease(input: {

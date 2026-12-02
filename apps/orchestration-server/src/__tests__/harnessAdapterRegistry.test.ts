@@ -6,11 +6,13 @@ import {
   type HarnessAuthorityProfile,
   type HarnessExecutorAdapter,
 } from "@mission-control/workflow-engine";
+import { CodexV1ExecutorAdapter } from "../codexExecutorAdapter.js";
 import { HarnessAdapterRegistry } from "../harnessAdapterRegistry.js";
-import { ISOLATED_INVOCATION_MANIFEST, ISOLATED_INVOCATION_ADAPTER_ARTIFACT } from "@mission-control/workflow-engine/harness-contract";
+import { findKnownIsolatedHarness } from "@mission-control/workflow-engine/harness-contract";
 
 describe("HarnessAdapterRegistry", () => {
-  it("requires the exact offline backend artifact and denies expanded capabilities", () => {
+  it.each(["2", "3"])("requires the exact offline backend v%s and denies expanded capabilities", version => {
+    const { manifest: ISOLATED_INVOCATION_MANIFEST, adapter: ISOLATED_INVOCATION_ADAPTER_ARTIFACT } = findKnownIsolatedHarness(version)!;
     const adapter = fixtureAdapter("isolated-invocation", ISOLATED_INVOCATION_MANIFEST.identity.adapterVersion);
     const caps: any = { ...adapter.capabilities(), provider: undefined, supportsRepositoryMutation: false,
       isolationModes: [...ISOLATED_INVOCATION_MANIFEST.sandbox.isolationModes], executionBackends: ["isolated-container"],
@@ -26,6 +28,7 @@ describe("HarnessAdapterRegistry", () => {
       v => { v.supportsResume = true; }, v => { v.executionBackends.push("persistent-worker"); },
       v => { v.runtimeArtifact.executableSha256 = "0".repeat(64); },
       v => { v.capabilityManifest.effectiveConfigSha256 = "0".repeat(64); },
+      v => { v.version = version === "3" ? "2" : "3"; },
     ];
     for (const substitute of substitutions) {
       const changed = structuredClone(pristine); substitute(changed); adapter.capabilities = () => changed;
@@ -106,6 +109,22 @@ describe("HarnessAdapterRegistry", () => {
     expect(registry.supports({ adapter: "deepseek-harness", version: "v1" }, "remote-sandbox")).toBe(false);
     expect(registry.requireCapabilities({ adapter: "deepseek-harness", version: "v1" }).authority)
       .toEqual(NO_HARNESS_AUTHORITY);
+  });
+
+  it("allows narrowing a manifest only to remote-sandbox with a container-image identity", () => {
+    const remoteOnly = new CodexV1ExecutorAdapter("codex", undefined, undefined, { platform: "linux", arch: "x64" },
+      { remoteOnlyImageDigest: `sha256:${"b".repeat(64)}` });
+    const registry = new HarnessAdapterRegistry([remoteOnly]);
+    expect(registry.supports({ adapter: "codex", version: "v1" }, "remote-sandbox")).toBe(true);
+    expect(registry.supports({ adapter: "codex", version: "v1" }, "persistent-worker")).toBe(false);
+    const narrowed = (executionBackends: Array<"persistent-worker" | "remote-sandbox">, runtimeArtifact = remoteOnly.capabilities().runtimeArtifact) => {
+      const local = new CodexV1ExecutorAdapter("codex", undefined, undefined, { platform: "darwin", arch: "arm64" });
+      return Object.assign(Object.create(Object.getPrototypeOf(local)), local, {
+        capabilities: () => ({ ...local.capabilities(), executionBackends, runtimeArtifact }),
+      });
+    };
+    expect(() => new HarnessAdapterRegistry([narrowed(["persistent-worker"])])).toThrow(/execution backends do not match/);
+    expect(() => new HarnessAdapterRegistry([narrowed(["remote-sandbox"], CODEX_V1_RUNTIME_ARTIFACT)])).toThrow(/execution backends do not match/);
   });
 
   it("requires every adapter to support the worker's advertised backends", () => {

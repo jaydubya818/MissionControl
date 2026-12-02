@@ -56,6 +56,8 @@ import {
   mintInstallationToken,
 } from "./githubAppRuntime.js";
 import { configuredFactoryHarnessAdapters, createIsolatedFactoryHarness } from "./factoryHarnessComposition.js";
+import { controlPlaneClockReadiness, measureControlPlaneClockSkew, type ControlPlaneClockMeasurement } from "./controlPlaneClock.js";
+import { harnessStartupReadinessIssues } from "./harnessStartupReadiness.js";
 import { loadFabExecutorAdapter } from "./fabExecutorAdapter.js";
 import { createFabBedrockBrokerFactory } from "./fabBedrockBroker.js";
 import { createFabOpenRouterBrokerFactory } from "./fabOpenRouterBroker.js";
@@ -78,6 +80,7 @@ import {
 import { localQualificationRepositoryBinding } from "./localQualificationRepository.js";
 import { resolveServerBinding } from "./runtimeServerConfig.js";
 import os from "node:os";
+import { parseFactoryVersionBindings } from "./factoryStartupReadiness.js";
 
 // Fab enrollment/configuration is explicit startup input. Capture its selected source
 // before MC's legacy dotenv loading so repository dotenv cannot enroll or override it.
@@ -180,6 +183,12 @@ const REMOTE_SANDBOX_BACKEND_READY = Boolean(bedrockTransport)
   || (process.env.CODEX_WORKER_REMOTE_SANDBOX_ENABLED === "1"
     && Boolean(process.env.EXEDEV_IDENTITY_FILE?.trim())
     && Boolean(process.env.OPENROUTER_MANAGEMENT_API_KEY?.trim()));
+// Remote-only Codex: Attempts run only in the admitted sandbox image; the host
+// never runs Codex, so it needs no local native runtime. Requires the remote backend.
+const CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST = process.env.CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST?.trim() || undefined;
+if (CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST && (!CODEX_FACTORY_WORKER_ENABLED || !REMOTE_SANDBOX_BACKEND_READY)) {
+  executionConfigurationErrors.push("CODEX_REMOTE_ONLY_REQUIRES_REMOTE_SANDBOX");
+}
 const FACTORY_WORKER_EXECUTION_BACKENDS = OFFLINE_FACTORY_WORKER_ENABLED
   ? ["isolated-container"] as const
   : REMOTE_SANDBOX_BACKEND_READY
@@ -313,6 +322,7 @@ const factoryBootstrap = optionalExecutionConfiguration("FACTORY_BOOTSTRAP_INVAL
   const factoryHarnessRegistry = new HarnessAdapterRegistry(
     [...configuredFactoryHarnessAdapters({
       codexEnabled: CODEX_FACTORY_WORKER_ENABLED,
+      codexRemoteOnlyImageDigest: CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST,
       codexBedrockEnabled: CODEX_BEDROCK_HARNESS_ENABLED,
       codexBedrockRouteAdmitted: Boolean(bedrockTransport),
       deepseekEnabled: DEEPSEEK_HARNESS_EXECUTOR_ENABLED,
@@ -436,6 +446,7 @@ let factoryExecutionReadiness: FactoryExecutionReadiness = DURABLE_FACTORY_WORKE
   ? "STARTING"
   : "DISABLED";
 let factoryExecutionReadinessCode: string | null = null;
+let controlPlaneClock: ControlPlaneClockMeasurement | null = null;
 
 // ============================================================================
 // COORDINATOR TICK
@@ -490,8 +501,10 @@ async function runTick(): Promise<any> {
           id: a._id,
           name: a.name,
           role: a.role,
+          status: a.status,
+          allowedTaskTypes: a.allowedTaskTypes ?? [],
           capabilities: a.allowedTaskTypes ?? [],
-          currentTaskCount:
+          activeTaskCount:
             (allTasks ?? []).filter(
               (t: any) =>
                 t.assigneeIds?.includes(a._id) &&
@@ -698,6 +711,9 @@ app.get("/ready", (c) => {
       accounting: accountingReady ? "READY" : accountingInitializing ? "STARTING" : "FAILED",
       factoryExecution: factoryExecutionReadiness,
     },
+    controlPlaneClock: controlPlaneClock?.ok
+      ? { skewMs: Math.round(controlPlaneClock.skewMs), uncertaintyMs: Math.round(controlPlaneClock.uncertaintyMs), measuredAt: controlPlaneClock.measuredAt }
+      : controlPlaneClock ? { error: controlPlaneClock.reason, measuredAt: controlPlaneClock.measuredAt } : null,
     code: factoryExecutionReadinessCode,
   }, ready ? 200 : 503);
 });
@@ -1804,6 +1820,17 @@ export async function startFactoryExecution(): Promise<boolean> {
       factoryExecutionReadinessCode = "ACCOUNTING_CONFIGURATION_OR_STORAGE_INVALID";
       return false;
     }
+    // Leases and heartbeats assume worker and control-plane clocks agree.
+    controlPlaneClock = await measureControlPlaneClockSkew({ backendUrl: CONVEX_URL ?? "" });
+    const clockReadiness = controlPlaneClockReadiness(controlPlaneClock);
+    console.log(`[orchestration] control-plane clock: ${controlPlaneClock.ok
+      ? `skew ${Math.round(controlPlaneClock.skewMs)} ms ± ${Math.round(controlPlaneClock.uncertaintyMs)} ms`
+      : controlPlaneClock.reason}`);
+    if (!clockReadiness.ok) {
+      factoryExecutionReadiness = "FAILED";
+      factoryExecutionReadinessCode = clockReadiness.code;
+      return false;
+    }
     if (!factoryConfigurationConflict && factoryHostReporter) {
       await assertHarnessAdaptersReady(factoryHarnessRegistry);
       await factoryHostReporter.start();
@@ -1911,18 +1938,8 @@ function requiredRuntimeSetting(name: string) {
 }
 
 async function assertHarnessAdaptersReady(registry: HarnessAdapterRegistry) {
-  const health = await Promise.all(
-    registry.registrations().map(async ({ adapter, capabilities, manifest }) => ({
-      identity: manifest?.identity ?? { adapterId: capabilities.adapter, adapterVersion: capabilities.version },
-      health: await adapter.health(),
-    })),
-  );
-  const unavailable = health.filter(({ health: result }) => result.status !== "READY");
-  if (unavailable.length > 0) {
-    throw new Error(unavailable.map(({ identity, health: result }) =>
-      `${identity.adapterId}/${identity.adapterVersion}: ${result.details ?? result.status}`
-    ).join("; "));
-  }
+  const issues = await harnessStartupReadinessIssues(registry.registrations(), FACTORY_WORKER_EXECUTION_BACKENDS);
+  if (issues.length > 0) throw new Error(issues.join("; "));
 }
 
 function boundedPositiveInteger(value: string | undefined, fallback: number) {
@@ -1933,32 +1950,6 @@ function boundedPositiveInteger(value: string | undefined, fallback: number) {
 function commaSeparatedValues(value: string | undefined) {
   const values = value?.split(",").map((item) => item.trim()).filter(Boolean);
   return values?.length ? values : undefined;
-}
-
-function parseFactoryVersionBindings(
-  value: string | undefined,
-  repositoryId: string,
-): FactoryHostReporterConfig["factoryVersionBindings"] {
-  if (!value?.trim()) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new Error("CODEX_WORKER_FACTORY_VERSION_BINDINGS_JSON must be valid JSON.");
-  }
-  if (!Array.isArray(parsed) || parsed.length < 1 || parsed.length > 32) {
-    throw new Error("CODEX_WORKER_FACTORY_VERSION_BINDINGS_JSON must contain 1-32 bindings.");
-  }
-  return parsed.map((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      throw new Error("Every Factory Version worker binding must be an object.");
-    }
-    const binding = item as Record<string, unknown>;
-    if (binding.repositoryId !== repositoryId) {
-      throw new Error("Factory Version worker bindings must use CODEX_WORKER_REPOSITORY_ID.");
-    }
-    return binding as unknown as NonNullable<FactoryHostReporterConfig["factoryVersionBindings"]>[number];
-  });
 }
 
 function attestationStatus(value: string | undefined) {

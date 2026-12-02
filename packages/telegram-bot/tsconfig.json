@@ -8,9 +8,13 @@
   "include": [
     "src/**/*",
     "../../convex/lib/**/*.ts",
+    "../../convex/auth.config.ts",
     "../../convex/capabilityPolicy.ts",
     "../../convex/factory/incidentControls.ts",
-    "../../convex/inferenceGateway.ts"
+    "../../convex/inferenceGateway.ts",
+    "../../convex/missions.ts",
+    "../../convex/sofieEnterprise.ts",
+    "../../convex/workOrders.ts"
   ],
   "references": [
     { "path": "../shared" },

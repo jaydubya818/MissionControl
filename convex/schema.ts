@@ -1,3 +1,5 @@
+import { fixtureRegistration, fixtureBudget, trialState } from "./lib/enterpriseCompatibilityValidators";
+import { enterpriseReservationValidator, enterpriseSettlementValidator } from "./lib/enterpriseAccountingValidators";
 import { providerPriceValidator, providerReservationValidator, providerUsageValidator } from "./lib/providerLiabilityValidators";
 import { capabilityPolicyTables } from './lib/capabilityPolicySchema';
 /**
@@ -64,6 +66,7 @@ import {
   reviewCorrectionCategoryValidator,
 } from "./lib/reviewIntelligenceValidators";
 import { evalControlPlaneTables } from "./lib/evalControlPlaneSchema";
+import { factoryReplayTables } from "./lib/factoryReplaySchema";
 import {
   factoryIncidentContainmentActionValidator,
   factoryIncidentControlExecutionValidator,
@@ -72,6 +75,7 @@ import {
   factoryIncidentProposalKindValidator,
   factoryIncidentSeverityValidator,
 } from "./lib/factoryIncident";
+import { intakeSourceValidator } from "./lib/factoryIntake";
 import {
   factoryIncidentControlReceiptTypeValidator,
   repositoryDispatchAdmissionValidator,
@@ -1020,6 +1024,7 @@ export const schemaTablesPartOne = {
   // PROJECTS (Multi-Project Workspaces)
   // -------------------------------------------------------------------------
   projects: defineTable({
+    enterpriseAccountingMode: v.optional(v.literal("ISOLATED_DETERMINISTIC")),
     // ARM: Tenant scope (optional for migration; will be required after backfill)
     tenantId: v.optional(v.id("tenants")),
     
@@ -1143,6 +1148,7 @@ export const schemaTablesPartOne = {
   // installation tokens are minted by the orchestration boundary and are never
   // persisted in Convex.
   githubAppInstallations: defineTable({
+    issueIntakeEnabled: v.optional(v.boolean()),
     tenantId: v.optional(v.id("tenants")),
     projectId: v.id("projects"),
     repositoryId: v.id("workspaceRepositories"),
@@ -1221,7 +1227,10 @@ export const schemaTablesPartOne = {
       v.literal("IGNORED"),
       v.literal("FAILED")
     ),
-    replayState: v.union(v.literal("ORIGINAL"), v.literal("DUPLICATE")),
+    replayState: v.union(v.literal("ORIGINAL"), v.literal("DUPLICATE"), v.literal("RETRY")),
+    payloadDigest: v.optional(v.string()),
+    processingLeaseExpiresAt: v.optional(v.number()),
+    failureHistory: v.optional(v.array(v.object({ attempt: v.number(), reason: v.string(), at: v.number() }))),
     attemptCount: v.number(),
     receivedAt: v.number(),
     lastAttemptAt: v.number(),
@@ -1233,6 +1242,71 @@ export const schemaTablesPartOne = {
     .index("by_repository", ["repositoryId"])
     .index("by_installation", ["installationId"])
     .index("by_received", ["receivedAt"]),
+
+  factoryIntakePolicies: defineTable({
+    tenantId: v.id("tenants"),
+    projectId: v.id("projects"),
+    repositoryId: v.id("workspaceRepositories"),
+    version: v.number(),
+    enabled: v.boolean(),
+    githubEnabled: v.boolean(),
+    githubInstallationId: v.optional(v.string()),
+    githubRequiredLabel: v.string(),
+    githubActorIds: v.array(v.string()),
+    productErrorsEnabled: v.boolean(),
+    productConnectionKey: v.optional(v.string()),
+    productSecretEnv: v.optional(v.string()),
+    productActorIds: v.array(v.string()),
+    application: v.optional(v.string()),
+    environmentId: v.optional(v.id("environments")),
+    ownerMemberId: v.id("orgMembers"),
+    owningTeamId: v.id("scrumTeams"),
+    codeScopeIds: v.array(v.id("repositoryCodeScopes")),
+    budgetUsd: v.number(),
+    maxCorrectiveIterations: v.number(),
+    maxMissionsPerHour: v.number(),
+    authorizedBy: v.id("operators"),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_repository", ["repositoryId"])
+    .index("by_product_connection", ["productConnectionKey"])
+    .index("by_project", ["projectId"]),
+
+  factoryIntakeDeliveries: defineTable({
+    tenantId: v.id("tenants"),
+    projectId: v.id("projects"),
+    repositoryId: v.id("workspaceRepositories"),
+    policyId: v.id("factoryIntakePolicies"),
+    receivedPolicyVersion: v.number(),
+    processedPolicyVersion: v.optional(v.number()),
+    deliveryKey: v.string(),
+    payloadDigest: v.string(),
+    source: intakeSourceValidator,
+    sourceKey: v.string(),
+    githubDeliveryId: v.optional(v.id("githubWebhookDeliveries")),
+    status: v.union(v.literal("RECEIVED"), v.literal("PROCESSED"), v.literal("IGNORED"), v.literal("FAILED")),
+    outcome: v.optional(v.union(v.literal("CREATED"), v.literal("CORRELATED"), v.literal("RECURRENCE"), v.literal("REGRESSION"), v.literal("IGNORED"))),
+    reason: v.optional(v.string()),
+    attempts: v.number(),
+    failures: v.array(v.object({ attempt: v.number(), code: v.string(), at: v.number() })),
+    receivedAt: v.number(),
+    processedAt: v.optional(v.number()),
+    lastScheduledAt: v.optional(v.number()),
+    missionId: v.optional(v.id("missions")),
+    incidentId: v.optional(v.id("factoryIncidents")),
+    previousDeliveryId: v.optional(v.id("factoryIntakeDeliveries")),
+    restoredReleaseId: v.optional(v.id("factoryReleases")),
+    restorationReceiptId: v.optional(v.id("verificationReceipts")),
+    restorationObservedAt: v.optional(v.number()),
+    restorationRecordedBy: v.optional(v.id("operators")),
+  })
+    .index("by_policy_delivery", ["policyId", "deliveryKey"])
+    .index("by_policy_source", ["policyId", "sourceKey", "receivedAt"])
+    .index("by_policy_received", ["policyId", "receivedAt"])
+    .index("by_policy_outcome_processed", ["policyId", "outcome", "processedAt"])
+    .index("by_project_received", ["projectId", "receivedAt"])
+    .index("by_status", ["status", "receivedAt"]),
 
   factoryProviderPrices: defineTable({
     projectId: v.id("projects"), snapshot: providerPriceValidator, digest: v.string(),
@@ -1251,7 +1325,22 @@ export const schemaTablesPartOne = {
       "usage.providerRequestId",
     ]) ,
 
+  factoryDelegationTrials: defineTable({
+    tenantId: v.id("tenants"), projectId: v.id("projects"), missionId: v.id("missions"),
+    factoryDefinitionId: v.id("factoryDefinitions"), delegationId: v.string(),
+    partnerRequestId: v.string(), partnerWorkId: v.string(),
+    binding: v.any(), bindingDigest: v.string(), registrationDigest: v.string(),
+    resultInputDigest: v.optional(v.string()), qualityGateDecisionId: v.optional(v.id("qualityGateDecisions")),
+    state: trialState, observationRevision: v.number(), observationDigest: v.optional(v.string()),
+    partnerWorkOrderId: v.optional(v.string()), partnerRunId: v.optional(v.string()),
+    cancelRequested: v.boolean(), closed: v.boolean(), createdAt: v.number(), updatedAt: v.number(),
+  }).index("by_project_delegation", ["projectId", "delegationId"])
+    .index("by_factory", ["factoryDefinitionId"])
+    .index("by_project_request", ["projectId", "partnerRequestId"])
+    .index("by_project_work", ["projectId", "partnerWorkId"]),
+
   factoryDefinitions: defineTable({
+    enterpriseRegistration: v.optional(fixtureRegistration),
     tenantId: v.optional(v.id("tenants")),
     projectId: v.id("projects"),
     repositoryId: v.id("workspaceRepositories"),
@@ -1678,6 +1767,11 @@ export const schemaTablesPartOne = {
   // are deliberately excluded; the digest and scoped identity are sufficient
   // for audit, idempotency, and incident investigation.
   serviceCommandReceipts: defineTable({
+    tenantId: v.optional(v.id("tenants")),
+    projectId: v.optional(v.id("projects")),
+    missionId: v.optional(v.id("missions")),
+    workOrderId: v.optional(v.id("workOrders")),
+    workflowRunId: v.optional(v.id("workflowRuns")),
     serviceId: v.string(),
     capability: v.string(),
     commandId: v.string(),
@@ -2023,10 +2117,63 @@ export const schemaTablesPartOne = {
   // -------------------------------------------------------------------------
   // SOFTWARE FACTORY: WORK ORDERS
   // -------------------------------------------------------------------------
+  enterprisePermitRequests: defineTable({
+    connectionId:v.id("enterpriseAppConnections"),projectId:v.id("projects"),tenantId:v.id("tenants"),ownerId:v.id("operators"),
+    missionId:v.id("missions"),workOrderId:v.id("workOrders"),proposalId:v.id("enterpriseMissionProposals"),intentKey:v.string(),
+    requestDigest:v.string(),request:v.any(),createdAt:v.number(),
+  }).index("by_connection_intent",["connectionId","intentKey"]),
+  // Hosted Sofie confirmations: single-use claim (APPLIED rows only) + audit receipts (REFUSED rows consume nothing) per (confirmation, step, Work). Written only by convex/lib/sofieConfirmationBridge.ts.
+  sofieConfirmationReceipts: defineTable({
+    installationId:v.string(), nonce:v.string(), confirmationDigest:v.string(),
+    step:v.union(v.literal("PLAN"),v.literal("PERMIT")), workId:v.string(),
+    status:v.union(v.literal("CLAIMED"),v.literal("APPLIED"),v.literal("REFUSED")),
+    subject:v.string(), keyId:v.string(), signature:v.string(), connectionId:v.string(),
+    // The complete signed bytes and the signer public key: every receipt can be re-verified independently of later configuration.
+    signedBinding:v.string(), signerPublicKey:v.string(),
+    ownerId:v.optional(v.id("operators")), result:v.optional(v.any()), reason:v.optional(v.string()),
+    createdAt:v.number(), updatedAt:v.number(),
+  }).index("by_installation_nonce",["installationId","nonce"]).index("by_digest_step_work",["confirmationDigest","step","workId"]),
+  enterpriseExecutionPermits: defineTable({
+    connectionId:v.id("enterpriseAppConnections"), proposalId:v.id("enterpriseMissionProposals"),
+    tenantId:v.id("tenants"), projectId:v.id("projects"), ownerId:v.id("operators"), missionId:v.id("missions"),
+    workOrderId:v.id("workOrders"), approvalId:v.id("approvalDecisions"), intentKey:v.string(), requestDigest:v.string(),
+    control:v.optional(v.object({sequence:v.number(),operation:v.union(v.literal("revoke"),v.literal("disable_new")),reason:v.string(),requestedAt:v.number(),delivery:v.optional(v.object({attemptedAt:v.number(),outcome:v.union(v.literal("DELIVERED"),v.literal("PENDING_BACKEND"))})),acknowledgment:v.optional(v.object({controlDigest:v.string(),authority:v.union(v.literal("FENCED"),v.literal("NEW_ADMISSIONS_DENIED")),cleanup:v.union(v.literal("PENDING_BACKEND"),v.literal("CONFIRMED")),acknowledgedAt:v.number()}))})),
+    factoryResultObservation:v.optional(v.any()),
+    binding:v.string(), workKey:v.string(), document:v.any(), permitSha256:v.string(), createdAt:v.number(), revokedAt:v.optional(v.number()),
+  }).index("by_connection_intent",["connectionId","intentKey"]).index("by_binding",["binding"]).index("by_connection_work",["connectionId","workKey"]).index("by_mission",["missionId"]),
+  enterprisePermitAdmissionReceipts: defineTable({
+    kind:v.union(v.literal("CHALLENGE"),v.literal("ADMISSION")),
+    connectionId:v.id("enterpriseAppConnections"), permitId:v.id("enterpriseExecutionPermits"), commandId:v.string(),
+    payloadDigest:v.string(), document:v.any(), createdAt:v.number(),
+  }).index("by_connection_command",["connectionId","commandId"]).index("by_permit_kind",["permitId","kind"]),
+  // MyEve -> MissionControl permit cancellation, correlated by the caller-supplied id so retries with new command ids replay.
+  enterprisePermitCancelRequests: defineTable({
+    connectionId:v.id("enterpriseAppConnections"), permitId:v.id("enterpriseExecutionPermits"), correlationId:v.string(),
+    requestDigest:v.string(), reason:v.union(v.literal("OWNER_CANCELED_WORK"),v.literal("WORK_ABANDONED")), commandId:v.string(), createdAt:v.number(),
+  }).index("by_connection_correlation",["connectionId","correlationId"]),
+  enterpriseAppConnections: defineTable({
+    installedEnrollment:v.optional(v.any()),
+    resultScope: v.optional(v.object({ missionId:v.id("missions"), planId:v.id("missionPlans"), planRevision:v.number(), planDigest:v.string() })),
+    tenantId: v.id("tenants"), projectId: v.id("projects"), ownerId: v.id("operators"),
+    ownerMemberId: v.id("orgMembers"), owningTeamId: v.id("scrumTeams"),
+    applicationId: v.literal("myeve-sofie-readiness-v1"), keyId: v.string(),
+    expiresAt: v.number(), revokedAt: v.optional(v.number()), createdAt: v.number(),
+  }).index("by_owner", ["ownerId"]),
+
+  enterpriseMissionProposals: defineTable({
+    connectionId: v.id("enterpriseAppConnections"), tenantId: v.id("tenants"), projectId: v.id("projects"),
+    ownerId: v.id("operators"), intentKey: v.string(), digest: v.string(),
+    proposal: v.object({ title: v.string(), objective: v.string(), workstreams: v.array(v.string()),
+      milestones: v.array(v.string()), stopCondition: v.string(), budgetMicrousd: v.literal(0) }),
+    createdAt: v.number(), expiresAt: v.number(), authorizedAt: v.optional(v.number()),
+    authorizedDigest: v.optional(v.string()), revokedAt: v.optional(v.number()), missionId: v.optional(v.id("missions")),
+  }).index("by_connection_intent", ["connectionId", "intentKey"]),
+
   missions: defineTable({
     capabilityAuthorities: v.optional(v.array(v.object({
       scope: v.string(), version: v.number(), policyId: v.string(), capabilityId: v.string(),
     }))),
+    ownerOperatorId: v.optional(v.id("operators")),    enterpriseFixtureBudget: v.optional(fixtureBudget),
     tenantId: v.optional(v.id("tenants")),
     projectId: v.optional(v.id("projects")),
     idempotencyKey: v.optional(v.string()),
@@ -3604,6 +3751,7 @@ export const schemaTablesPartOne = {
     
     // Idempotency
     idempotencyKey: v.string(),
+    requestDigest: v.optional(v.string()),
     
     // References
     agentId: v.id("agents"),
@@ -3744,6 +3892,11 @@ export const schemaTablesPartOne = {
       v.literal("CANCELED")
     ),
     
+    // Server-owned authenticated decision identity; legacy display IDs do not qualify.
+    requestorOperatorId: v.optional(v.id("operators")),
+    decidedByOperatorId: v.optional(v.id("operators")),
+    firstDecisionOperatorId: v.optional(v.id("operators")),
+    decisionIdentityVersion: v.optional(v.literal("authenticated-operator/v1")),
     // Decision
     decidedByAgentId: v.optional(v.id("agents")),
     decidedByUserId: v.optional(v.string()),
@@ -4619,6 +4772,7 @@ export const schemaTablesPartOne = {
     .index("by_work_order", ["workOrderId"]),
 
   inferenceRouteComparisons: defineTable({
+    missionIds: v.optional(v.array(v.id("missions"))),
     tenantId: v.optional(v.id("tenants")),
     projectId: v.id("projects"),
     leftRouteDigest: v.string(),
@@ -4644,6 +4798,7 @@ export const schemaTablesPartOne = {
   // AGENT PERFORMANCE (Learning System — Aggregated Metrics)
   // -------------------------------------------------------------------------
   agentPerformance: defineTable({
+    sourceTaskIds: v.optional(v.array(v.id("tasks"))),
     tenantId: v.optional(v.id("tenants")),
     agentId: v.id("agents"),
     projectId: v.optional(v.id("projects")),
@@ -4817,6 +4972,7 @@ export const schemaTablesPartTwo = {
     .index("by_fixture", ["fixtureKey"]),
 
   missionAssignments: defineTable({
+    operatorId: v.optional(v.id("operators")),
     tenantId: v.id("tenants"),
     projectId: v.id("projects"),
     missionId: v.id("missions"),
@@ -5473,6 +5629,7 @@ export const schemaTablesPartTwo = {
       authorizedAt: v.number(),
     }), v.object({
       schema: v.literal("work-order-offline-cost-authorization/v1"),
+      enterprise: v.optional(enterpriseReservationValidator),
       policyEnvelopeId: v.string(),
       policyEnvelopeDigest: v.string(),
       workOrderPolicyDigest: v.string(),
@@ -5504,6 +5661,8 @@ export const schemaTablesPartTwo = {
       varianceUsd: v.optional(v.number()),
       authorizedAt: v.number(),
     }))),
+    enterpriseSettlement: v.optional(enterpriseSettlementValidator),
+    enterpriseAccountingParent: v.optional(v.object({ workflowRunId: v.id("workflowRuns"), reservationDigest: v.string(), bindingDigest: v.string(), resultDigest: v.string() })),
     stopCondition: v.optional(v.string()),
     scheduledWindow: v.optional(v.object({
       startsAt: v.number(),
@@ -6176,6 +6335,7 @@ export const schemaTablesPartTwo = {
   // WORKFLOW METRICS (Aggregated Workflow Performance Stats)
   // -------------------------------------------------------------------------
   workflowMetrics: defineTable({
+    sourceWorkflowRunIds: v.optional(v.array(v.id("workflowRuns"))),
     // ARM: Tenant scope (optional, backfill later)
     tenantId: v.optional(v.id("tenants")),
     // Identity
@@ -7513,6 +7673,7 @@ export const schemaTablesPartTwo = {
   // EVAL CONTROL PLANE (diagnostic evidence; never acceptance authority)
   // -------------------------------------------------------------------------
   ...evalControlPlaneTables,
+  ...factoryReplayTables,
   ...capabilityPolicyTables,
 
   // -------------------------------------------------------------------------
@@ -8332,6 +8493,7 @@ export const schemaTablesPartTwo = {
   // HARNESS ENGINEERING: META LOOP SUGGESTIONS
   // -------------------------------------------------------------------------
   metaLoopSuggestions: defineTable({
+    sourceMissionIds: v.optional(v.array(v.id("missions"))),
     projectId: v.optional(v.id("projects")),
     kind: v.union(
       v.literal("VERIFIER"),
@@ -8413,6 +8575,7 @@ export const schemaTablesPartTwo = {
       baseline: v.number(),
       result: v.number(),
       target: v.number(),
+      targetDirection: v.optional(v.union(v.literal("HIGHER_IS_BETTER"), v.literal("LOWER_IS_BETTER"))),
       unit: v.string(),
       verdict: v.union(v.literal("MET"), v.literal("MISSED")),
       evidenceRefs: v.array(v.string()),

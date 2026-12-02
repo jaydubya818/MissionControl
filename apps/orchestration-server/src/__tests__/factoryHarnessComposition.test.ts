@@ -65,6 +65,25 @@ describe("Factory harness startup composition", () => {
     expect(createDeepSeek).toHaveBeenCalledTimes(deepseekCalls);
   });
 
+  it("composes a remote-only Codex adapter only when a remote image digest is configured", () => {
+    const remoteOnlyImageDigest = "sha256:41a66f1d6f7b90618a6c58fb9a1a336ef69ab2794fc1322233e4a5d9788782b8";
+    const createDeepSeek = vi.fn(() => new DeepSeekHarnessExecutorAdapter({ enabled: true }));
+    const createCodex = vi.fn(() => new CodexV1ExecutorAdapter());
+    configuredFactoryHarnessAdapters({ codexEnabled: true, deepseekEnabled: false, legacyFactoryWorkerEnabled: false }, { createCodex, createDeepSeek });
+    expect(createCodex).toHaveBeenCalledWith(undefined);
+    configuredFactoryHarnessAdapters({
+      codexEnabled: true, codexRemoteOnlyImageDigest: remoteOnlyImageDigest, deepseekEnabled: false, legacyFactoryWorkerEnabled: false,
+    }, { createCodex, createDeepSeek });
+    expect(createCodex).toHaveBeenLastCalledWith({ remoteOnlyImageDigest });
+    const [adapter] = configuredFactoryHarnessAdapters({
+      codexEnabled: true, codexRemoteOnlyImageDigest: remoteOnlyImageDigest, deepseekEnabled: false, legacyFactoryWorkerEnabled: false,
+    });
+    expect(adapter.capabilities()).toMatchObject({
+      executionBackends: ["remote-sandbox"],
+      runtimeArtifact: { kind: "CONTAINER_IMAGE", imageDigest: remoteOnlyImageDigest, executableSha256: null },
+    });
+  });
+
   it("fails startup when a Factory worker mode is enabled without an explicit adapter", () => {
     const createCodex = vi.fn(() => new CodexV1ExecutorAdapter());
     const createDeepSeek = vi.fn(() => new DeepSeekHarnessExecutorAdapter({ enabled: true }));
