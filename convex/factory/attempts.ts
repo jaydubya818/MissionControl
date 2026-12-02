@@ -712,6 +712,32 @@ export const claimInternal = internalMutation({
       }
     }
     if (!workOrder || workOrder.currentExecutionRunId !== run._id || workOrder.currentRevisionNumber !== run.workOrderRevisionNumber) {
+      if (workOrder && run.status === "PENDING" && !run.lease) {
+        // A never-claimed Attempt bound to a superseded Work Order revision can never run:
+        // retire it terminally instead of failing every worker poll forever.
+        const supersededReason = "Factory attempt was superseded by a newer Work Order revision before it was claimed.";
+        await ctx.db.patch(run._id, {
+          status: "CANCELED",
+          completedAt: now,
+          failureReason: supersededReason,
+          lease: undefined,
+          executionPhase: "TERMINAL",
+          steps: reconcileTerminalWorkflowSteps(run.steps, "CANCELED", supersededReason, now),
+        });
+        await insertEvent(ctx, run, {
+          idempotencyKey: `attempt-superseded:${run.runId}`,
+          eventType: "RUN_CANCELED",
+          workflowStep: "claim",
+          actor: `service:${args.ownerId}`,
+          status: "CANCELED",
+          startedAt: run.startedAt,
+          endedAt: now,
+          errorSummary: supersededReason,
+          commandSummary: supersededReason,
+        });
+        await finishAttemptTrace(ctx, run, { status: "CANCELED", completedAt: now, failureReason: supersededReason });
+        return { claimed: false as const, reason: "superseded-by-revision", disposition: "CANCELLED" as const };
+      }
       throw new Error("Factory attempt is no longer the current Work Order revision.");
     }
     const repositoryDataClassification = normalizeRepositoryDataClassification(repository.dataClassification);
