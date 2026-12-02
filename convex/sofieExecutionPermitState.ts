@@ -10,7 +10,7 @@ import { v } from 'convex/values';
 import { mutation, query } from './lib/missionScopedFunctions';
 import { internalMutation } from './_generated/server';
 import { admissionReceipt, canonicalPermitJson, parseAdmissionChallenge, parseExecutionPermit, parsePermitAdmission, parsePermitWork, permitDenied, permitDigest, requirePermitEnrollment } from '../packages/shared/src/executionPermit';
-import { enterpriseDigest } from '../packages/shared/src/sofieEnterprise';
+import { enterpriseDigest, SOFIE_APPLICATION } from '../packages/shared/src/sofieEnterprise';
 import { authenticatePermitCommand, currentPermit, permitConnection, permitMission, permitLifecycleOwner } from './lib/executionPermitAuthority';
 import type { MutationCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
@@ -61,6 +61,9 @@ export async function approveExecutionPermit(ctx: MutationCtx,args: any) {
   return {document,enrollment:e};
 }
 export const approve = mutation({args:approveArgs,handler:approveExecutionPermit});
+function permitStatus(row:{revokedAt?:number;control?:{operation:string}|null;document:unknown}) {
+  return row.revokedAt!==undefined?(row.control?.operation==='disable_new'?'NEW_ADMISSIONS_DENIED':'REVOKED'):parseExecutionPermit(row.document).expiresAt<=Date.now()?'EXPIRED':'OWNER_APPROVED';
+}
 export const revoke = mutation({args:{projectId:v.id('projects'),permitId:v.id('enterpriseExecutionPermits')},handler:async(ctx,args)=>{
   if(!await ctx.auth.getUserIdentity())return permitDenied();
   const row=await ctx.db.get(args.permitId); if(!row||row.projectId!==args.projectId) return permitDenied();
@@ -77,7 +80,7 @@ export const inspect = query({args:{projectId:v.id('projects'),connectionId:v.id
   return {mode:'INSTALLED_NONPRODUCTION',installationId:live.enrollment.installationId,truncated:rows.length>100,permits:await Promise.all(rows.slice(0,100).map(async row=>({
     permitId:row._id,missionId:row.missionId,workOrderId:row.workOrderId,work:parseExecutionPermit(row.document).work,
     factoryResult:await currentFactoryObservation(ctx as any,row),
-    operation:row.control?.operation??null,status:row.revokedAt!==undefined?(row.control?.operation==='disable_new'?'NEW_ADMISSIONS_DENIED':'REVOKED'):parseExecutionPermit(row.document).expiresAt<=Date.now()?'EXPIRED':'OWNER_APPROVED',authority:row.control?.acknowledgment?.authority??'PENDING_BACKEND',cleanup:row.control?.acknowledgment?.cleanup??'PENDING_BACKEND'})))};
+    operation:row.control?.operation??null,status:permitStatus(row),authority:row.control?.acknowledgment?.authority??'PENDING_BACKEND',cleanup:row.control?.acknowledgment?.cleanup??'PENDING_BACKEND'})))};
 }});
 // Internal-only service transaction authenticates its entire input before reading or writing permit state.
 export const authorizeAdmission = internalMutation({args:{envelope:commandEnvelope,payloadJson:v.string()},handler:async(ctx,args)=>{
@@ -214,4 +217,65 @@ export const acknowledgeControl=internalMutation({args:{envelope:commandEnvelope
  if(prior?.cleanup==='CONFIRMED'&&input.cleanup!=='CONFIRMED')return permitDenied();
  if(!prior||prior.cleanup!==input.cleanup)await ctx.db.patch(row._id,{control:{...row.control,acknowledgment:{controlDigest:input.controlDigest,authority:input.authority,cleanup:input.cleanup,acknowledgedAt:Date.now()}}});
  return {permitId:row._id,sequence:row.control.sequence,authority:input.authority,cleanup:input.cleanup,accounting:'UNCHANGED'};
+}});
+
+/** Ownership-only lookup: the permit must belong to the authenticated connection and its MissionControl owner. */
+async function connectionPermit(ctx:MutationCtx,live:{connection:{_id:Id<'enterpriseAppConnections'>};owner:{_id:Id<'operators'>}},permitId:unknown) {
+ if(typeof permitId!=='string'||!permitId.length||permitId.length>200)return permitDenied();
+ const row=await ctx.db.get(permitId as Id<'enterpriseExecutionPermits'>);
+ if(!row||row.connectionId!==live.connection._id||row.ownerId!==live.owner._id)return permitDenied();
+ return row;
+}
+const CANCEL_REASONS=['OWNER_CANCELED_WORK','WORK_ABANDONED'] as const;
+/**
+ * MyEve -> MissionControl cancellation. The installed application can only reduce authority on its own permit: MissionControl's
+ * existing permit revocation (the owner-revoke and Plan-supersession path) denies new admissions and issues the signed fence that
+ * MyEve reads and acknowledges. Mission, Plan, WorkOrder state and accounting stay MissionControl decisions and are not changed here.
+ * Retries are correlated by the caller-supplied correlationId (not the per-call commandId); reusing it for another request is denied.
+ */
+export const requestCancel=internalMutation({args:{envelope:commandEnvelope,payloadJson:v.string()},handler:async(ctx,args)=>{
+ let input:any;try{input=JSON.parse(args.payloadJson);}catch{return permitDenied();}
+ if(!input||Object.keys(input).sort().join(',')!=='connectionId,correlationId,permitId,reason,schema'||input.schema!=='mc-permit-cancel-request/v1'
+   ||typeof input.correlationId!=='string'||!/^[A-Za-z0-9._:-]{1,160}$/.test(input.correlationId)||!CANCEL_REASONS.includes(input.reason))return permitDenied();
+ const live=await authenticatePermitCommand(ctx,args.envelope,args.payloadJson,input.connectionId,'enterprise.requestPermitCancel',true);
+ const row=await connectionPermit(ctx,live,input.permitId);
+ const requestDigest=enterpriseDigest({permitId:row._id,correlationId:input.correlationId,reason:input.reason});
+ const prior=await ctx.db.query('enterprisePermitCancelRequests').withIndex('by_connection_correlation',q=>q.eq('connectionId',live.connection._id).eq('correlationId',input.correlationId)).unique();
+ if(prior&&prior.requestDigest!==requestDigest)return permitDenied();
+ if(!prior){
+  const now=Date.now();
+  await ctx.db.insert('enterprisePermitCancelRequests',{connectionId:live.connection._id,permitId:row._id,correlationId:input.correlationId,requestDigest,
+    reason:input.reason,commandId:args.envelope.commandId,createdAt:now});
+  await revokePermit(ctx,row,`MYEVE_${input.reason}`);
+  await ctx.db.insert('missionEvents',{missionId:row.missionId,projectId:row.projectId,tenantId:row.tenantId,workOrderId:row.workOrderId,
+    eventType:'INSTALLED_PERMIT_CANCEL_REQUESTED',actorType:'SYSTEM',actorId:row.ownerId,timestamp:now,
+    summary:'Installed MyEve application canceled its Work; MissionControl revoked the permit. WorkOrder and Mission decisions remain with MissionControl',
+    metadata:{permitId:row._id,correlationId:input.correlationId,commandId:args.envelope.commandId,reason:input.reason,source:SOFIE_APPLICATION}});
+ }
+ const updated=(await ctx.db.get(row._id))!;
+ return {schema:'mc-permit-cancel/v1',permitId:row._id,correlationId:input.correlationId,replay:!!prior,admission:'DENIED_NEW_PERMITS',
+   control:updated.control?{sequence:updated.control.sequence,operation:updated.control.operation}:null,
+   authority:updated.control?.acknowledgment?.authority??'PENDING_BACKEND',cleanup:updated.control?.acknowledgment?.cleanup??'PENDING_BACKEND',
+   mission:'UNCHANGED',workOrder:'UNCHANGED',accounting:'UNCHANGED',executionAuthority:'NONE'};
+}});
+
+/**
+ * Service-authenticated readback of MissionControl's view of one permit, for MyEve reconciliation without an owner session.
+ * Read-only and informational (not signed): it grants nothing and cannot replace the signed permit, admission receipt or control.
+ */
+export const readStatus=internalMutation({args:{envelope:commandEnvelope,payloadJson:v.string()},handler:async(ctx,args)=>{
+ let input:any;try{input=JSON.parse(args.payloadJson);}catch{return permitDenied();}
+ if(!input||Object.keys(input).sort().join(',')!=='connectionId,permitId,schema'||input.schema!=='mc-permit-status-read/v1')return permitDenied();
+ const live=await authenticatePermitCommand(ctx,args.envelope,args.payloadJson,input.connectionId,'enterprise.readPermitStatus',true);
+ const row=await connectionPermit(ctx,live,input.permitId),document=parseExecutionPermit(row.document);
+ const [mission,workOrder]=await Promise.all([ctx.db.get(row.missionId),ctx.db.get(row.workOrderId)]);
+ const admissions=await ctx.db.query('enterprisePermitAdmissionReceipts').withIndex('by_permit_kind',q=>q.eq('permitId',row._id).eq('kind','ADMISSION')).take(101);
+ return {schema:'mc-permit-status/v1',permitId:row._id,permitSha256:row.permitSha256,missionId:row.missionId,planId:document.planId,
+   workOrderId:row.workOrderId,workOrderRevisionId:document.workOrderRevisionId,work:document.work,status:permitStatus(row),
+   mission:{state:mission?.state??null,planCurrent:mission?.currentPlanId===document.planId},
+   workOrder:{state:workOrder?.state??null,revisionCurrent:workOrder?.currentRevisionId===document.workOrderRevisionId},
+   admissions:{commandIds:admissions.slice(0,100).map(a=>a.commandId),truncated:admissions.length>100},
+   control:row.control?{sequence:row.control.sequence,operation:row.control.operation,reason:row.control.reason,requestedAt:row.control.requestedAt,
+     authority:row.control.acknowledgment?.authority??'PENDING_BACKEND',cleanup:row.control.acknowledgment?.cleanup??'PENDING_BACKEND'}:null,
+   observedAt:Date.now(),executionAuthority:'NONE'};
 }});

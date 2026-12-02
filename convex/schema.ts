@@ -2146,6 +2146,11 @@ export const schemaTablesPartOne = {
     connectionId:v.id("enterpriseAppConnections"), permitId:v.id("enterpriseExecutionPermits"), commandId:v.string(),
     payloadDigest:v.string(), document:v.any(), createdAt:v.number(),
   }).index("by_connection_command",["connectionId","commandId"]).index("by_permit_kind",["permitId","kind"]),
+  // MyEve -> MissionControl permit cancellation, correlated by the caller-supplied id so retries with new command ids replay.
+  enterprisePermitCancelRequests: defineTable({
+    connectionId:v.id("enterpriseAppConnections"), permitId:v.id("enterpriseExecutionPermits"), correlationId:v.string(),
+    requestDigest:v.string(), reason:v.union(v.literal("OWNER_CANCELED_WORK"),v.literal("WORK_ABANDONED")), commandId:v.string(), createdAt:v.number(),
+  }).index("by_connection_correlation",["connectionId","correlationId"]),
   enterpriseAppConnections: defineTable({
     installedEnrollment:v.optional(v.any()),
     resultScope: v.optional(v.object({ missionId:v.id("missions"), planId:v.id("missionPlans"), planRevision:v.number(), planDigest:v.string() })),

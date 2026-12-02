@@ -92,7 +92,8 @@ export async function authenticatePermitCommand(ctx: MutationCtx, envelope: Serv
 }
 
 export async function controlConnection(ctx:MutationCtx,id:Id<'enterpriseAppConnections'>,capability:string) {
-  if(!['enterprise.readPermitControl','enterprise.acknowledgePermitControl'].includes(capability))return permitDenied();
+  // Connection-identity-only capabilities: they read state or reduce authority, so they stay available after expiry or Plan change.
+  if(!['enterprise.readPermitControl','enterprise.acknowledgePermitControl','enterprise.requestPermitCancel','enterprise.readPermitStatus'].includes(capability))return permitDenied();
   const connection=await ctx.db.get(id);if(!connection)return permitDenied();
   const enrollment=parseOwnerEnrollment(connection.installedEnrollment),origins=installedOrigins();
   const owner=await ctx.db.get(connection.ownerId),project=await ctx.db.get(connection.projectId);
