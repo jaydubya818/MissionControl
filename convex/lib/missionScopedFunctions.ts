@@ -433,7 +433,11 @@ export const serviceAttemptAction: typeof rawAction = ((definition: any) => rawA
     const scoped: any = { ...ctx, [serviceState]: undefined };
     for (const method of ["runQuery", "runMutation"]) scoped[method] = (reference: any, input: any) => {
       const claim = scoped[serviceState];
-      return ctx[method](reference, claim ? { ...input, __missionService: claim } : input);
+      // A denial receipt records a refusal and grants no Attempt effect, so it
+      // never carries the claim (the capability-less deny builder would reject
+      // it and the refusal would go unrecorded).
+      const carry = claim && getFunctionName(reference) !== "serviceCommands:deny";
+      return ctx[method](reference, carry ? { ...input, __missionService: claim } : input);
     };
     return definition.handler(scoped, args);
   },
