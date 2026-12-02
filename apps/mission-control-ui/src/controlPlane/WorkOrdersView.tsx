@@ -2409,6 +2409,8 @@ function RequestRevisionDialog({
   const [allowedPathsText, setAllowedPathsText] = useState("");
   const [deniedPathsText, setDeniedPathsText] = useState("");
   const [allowSchemaChanges, setAllowSchemaChanges] = useState(false);
+  const [authoritySurfaces, setAuthoritySurfaces] = useState<string[]>([]);
+  const [authorityReason, setAuthorityReason] = useState("");
   const [verificationCommands, setVerificationCommands] = useState<Array<{
     id: string;
     name: string;
@@ -2418,6 +2420,8 @@ function RequestRevisionDialog({
 
   useEffect(() => {
     if (!open || !workOrder) return;
+    setAuthoritySurfaces(workOrder.verificationContract?.authorityPolicy?.allowedSurfaceMutations ?? []);
+    setAuthorityReason(workOrder.verificationContract?.authorityPolicy?.reason ?? "");
     setDesiredOutcome(workOrder.desiredOutcome ?? "");
     setWorkflowId(workOrder.workflowId ?? "");
     setRepository(workOrder.repository ?? "");
@@ -2450,9 +2454,17 @@ function RequestRevisionDialog({
   const hasInvalidVerificationCommand = parsedVerificationCommands.some((command) =>
     !command.executable.trim() || !command.parsedArgs.ok
   );
+  const authorityAllowanceInvalid = authoritySurfaces.length > 0 && !authorityReason.trim();
   const revisedVerificationContract = workOrder?.verificationContract
     ? {
         ...workOrder.verificationContract,
+        authorityPolicy: authoritySurfaces.length > 0
+          ? {
+              ...(workOrder.verificationContract.authorityPolicy ?? {}),
+              allowedSurfaceMutations: authoritySurfaces as any,
+              reason: authorityReason.trim(),
+            }
+          : undefined,
         checks: (workOrder.verificationContract.checks ?? []).map((check: any, index: number) => {
           const draft = parsedVerificationCommands[index];
           if (!draft || !draft.parsedArgs.ok) return check;
@@ -2575,6 +2587,36 @@ function RequestRevisionDialog({
                   </div>
                 ))}
               </div>
+              <div className="rounded-lg border border-[var(--panel-line)] bg-background/40 p-3">
+                <div className="text-sm font-medium text-foreground">Verification authority allowance</div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  A human-authored, frozen allowance for files that define what verification runs. Use it only when creating them is the work itself (for example a greenfield repository with no manifest yet). The candidate can never grant this to itself.
+                </p>
+                <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                  {["PACKAGE_MANIFEST", "LOCKFILE", "TEST_CONFIG", "BUILD_SCRIPT", "RUNNER_CONFIG"].map((surface) => (
+                    <label key={surface} className="flex items-center gap-2 text-xs text-foreground">
+                      <input
+                        type="checkbox"
+                        aria-label={`Allow ${surface} changes`}
+                        checked={authoritySurfaces.includes(surface)}
+                        onChange={(event) => setAuthoritySurfaces((current) => event.target.checked ? [...current, surface] : current.filter((item) => item !== surface))}
+                      />
+                      {surface}
+                    </label>
+                  ))}
+                </div>
+                <div className="mt-3 space-y-1.5">
+                  <Label htmlFor="revision-authority-reason">Allowance reason (required when any surface is allowed)</Label>
+                  <Textarea
+                    id="revision-authority-reason"
+                    aria-label="Verification authority allowance reason"
+                    value={authorityReason}
+                    onChange={(event) => setAuthorityReason(event.target.value)}
+                    rows={3}
+                  />
+                  {authorityAllowanceInvalid ? <p role="alert" className="text-xs text-danger">A reason is required to allow verification authority surfaces.</p> : null}
+                </div>
+              </div>
             </div>
           ) : null}
         </div>
@@ -2605,7 +2647,7 @@ function RequestRevisionDialog({
               allowDependencyChanges: Boolean(workOrder.changeBudget?.allowDependencyChanges),
               allowInfrastructureChanges: Boolean(workOrder.changeBudget?.allowInfrastructureChanges),
             },
-          })} disabled={creating || !changeSummary.trim() || !reason.trim() || !hasValidTotalCostCap || hasInvalidVerificationCommand}>{creating ? "Saving…" : "Request revision"}</Button>
+          })} disabled={creating || !changeSummary.trim() || !reason.trim() || !hasValidTotalCostCap || hasInvalidVerificationCommand || authorityAllowanceInvalid}>{creating ? "Saving…" : "Request revision"}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
