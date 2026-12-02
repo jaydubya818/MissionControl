@@ -59,6 +59,7 @@ import { deriveVerificationIndependence } from "@mission-control/workflow-engine
 import { requireRepositoryDispatchAdmission } from "./incidentControls";
 import { evaluateVerificationDecision } from "@mission-control/workflow-engine/verification-decision";
 import {
+  candidateHygieneDefects,
   compilePolicyV2VerificationPlan,
   effectivePolicyV2VerificationChecks,
   normalizePolicyV2VerificationResults,
@@ -2234,6 +2235,8 @@ export const reportVerificationInternal = internalMutation({
     if (!packet || !Array.isArray(packet.checks) || !isolation) {
       throw new Error("Completed Verification Attempt requires exact check evidence and an isolation attestation.");
     }
+    // Validated before any write. Offline reports cannot carry it (exact key set above).
+    const candidateDefects = candidateHygieneDefects(args.packet.candidateHygiene);
     if (workOrder.currentRevisionNumber !== sourceAttempt.workOrderRevisionNumber
       || workOrder.currentExecutionRunId !== run._id || !candidateSourceCanBeVerified(sourceAttempt)) {
       throw new Error("Verification result no longer belongs to the current candidate Attempt.");
@@ -2434,6 +2437,7 @@ export const reportVerificationInternal = internalMutation({
       independence: independence as any,
       requireHumanReview: workOrder.verificationContract.requireHumanReview,
       evaluatedAt: now,
+      candidateDefects,
     });
     await ctx.db.patch(verificationRun._id, {
       status: "COMPLETED",

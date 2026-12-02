@@ -615,7 +615,7 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
     await recovered.worker.stop();
   }, 15_000);
 
-  for (const policyRejected of [false, true]) it(`runs a separate verifier with policy rejection=${policyRejected} without executing rejected candidate code`, async () => {
+  async function runPolicyV2Verifier(policyRejected: boolean, afterVerification?: (worktree: string) => Promise<void>) {
     const checkoutRoot = await mkdtemp(path.join(tmpdir(), "mc-policy-v2-verifier-"));
     cleanup.push(checkoutRoot);
     await git(checkoutRoot, ["init", "-b", "main"]);
@@ -701,7 +701,12 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
       commitFactoryChanges,
       inspectCandidateChange,
       assertFactoryCandidateUnchanged,
-      executeIndependentVerification: vi.fn(executeIndependentVerification),
+      executeIndependentVerification: vi.fn(async (input: Parameters<typeof executeIndependentVerification>[0]) => {
+        const result = await executeIndependentVerification(input);
+        // Simulates candidate-controlled verification commands with side effects.
+        await afterVerification?.(input.repositoryRoot);
+        return result;
+      }),
       prepareFactoryDependencies: vi.fn(async () => ({ status: "NOT_REQUIRED" as const, packageManager: null })),
       loadGithubAppPrivateKey: () => undefined,
       getGithubAppId: () => undefined,
@@ -711,6 +716,11 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
     };
     const worker = new FactoryAttemptWorker(client, adapter, true, 60_000, dependencies);
     await worker.tick();
+    return { worker, reports, dependencies, executeImplementation, sourceRevision, candidateSha, treeSha };
+  }
+
+  for (const policyRejected of [false, true]) it(`runs a separate verifier with policy rejection=${policyRejected} without executing rejected candidate code`, async () => {
+    const { worker, reports, dependencies, executeImplementation, sourceRevision, candidateSha, treeSha } = await runPolicyV2Verifier(policyRejected);
     await waitForWorker(() => expect(worker.status().completedCount).toBe(1));
 
     expect(executeImplementation).not.toHaveBeenCalled();
@@ -728,6 +738,7 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
           finalSubjectMatch: true,
           attestedAt: expect.any(Number),
         },
+        candidateHygiene: { status: "CLEAN" },
       },
     });
     expect(dependencies.createOrReusePullRequest).not.toHaveBeenCalled();
@@ -739,6 +750,45 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
         expect.objectContaining({ verifierId: "factory-command/v1", status: "NOT_CONFIGURED" }),
       ]) });
     }
+    await worker.stop();
+  });
+
+  it("reports files left behind by an unchanged candidate as a hygiene defect instead of failing the Attempt", async () => {
+    const { worker, reports, candidateSha } = await runPolicyV2Verifier(false, async (worktree) => {
+      await mkdir(path.join(worktree, "dist", "assets"), { recursive: true });
+      await writeFile(path.join(worktree, "dist", "index.html"), "<html>built</html>\n");
+      await writeFile(path.join(worktree, "dist", "assets", "app.js"), "console.log('built');\n");
+    });
+    await waitForWorker(() => expect(worker.status().completedCount).toBe(1));
+    expect(worker.status().failedCount).toBe(0);
+    expect(reports).toHaveLength(1);
+    expect(reports[0].packet).toMatchObject({
+      terminal: { status: "COMPLETED" },
+      verification: { candidateRevision: candidateSha },
+      isolation: { headSha: candidateSha, finalSubjectMatch: true },
+      candidateHygiene: {
+        status: "DIRTY",
+        entries: ["?? dist/assets/app.js", "?? dist/index.html"],
+        totalEntries: 2,
+        truncated: false,
+      },
+    });
+    expect(JSON.stringify(reports[0].packet.candidateHygiene)).not.toContain("built");
+    await worker.stop();
+  });
+
+  it("keeps a verifier-moved candidate HEAD a hard Attempt failure", async () => {
+    const { worker, reports } = await runPolicyV2Verifier(false, async (worktree) => {
+      await git(worktree, ["commit", "--allow-empty", "-m", "verifier-authored commit"]);
+    });
+    await waitForWorker(() => expect(worker.status().failedCount).toBe(1));
+    expect(reports).toHaveLength(1);
+    expect(reports[0].packet.verification).toBeUndefined();
+    expect(reports[0].packet.candidateHygiene).toBeUndefined();
+    expect(reports[0].packet.terminal).toMatchObject({
+      status: "FAILED",
+      failureReason: expect.stringContaining("Verification changed the candidate commit"),
+    });
     await worker.stop();
   });
 });
