@@ -13,6 +13,7 @@ import {
   ensurePlanningWorktree,
   ensureVerificationWorktree,
   inspectCandidateChange,
+  inspectFactoryCandidateHygiene,
   listChangedFiles,
   prepareFactoryDependencies,
   releasePlanningWorktree,
@@ -198,6 +199,73 @@ describe("Factory Git runtime", () => {
 
     await expect(releasePlanningWorktree({ checkoutRoot: repository, worktree, planningRepositorySha }))
       .resolves.toBeUndefined();
+  });
+});
+
+describe("Factory candidate hygiene after verification", () => {
+  async function candidateRepository() {
+    const repository = await mkdtemp(path.join(tmpdir(), "mc-candidate-hygiene-")); cleanup.push(repository);
+    await git(repository, ["init", "-b", "main"]);
+    await git(repository, ["config", "user.name", "Synthetic Test"]);
+    await git(repository, ["config", "user.email", "synthetic@example.test"]);
+    await writeFile(path.join(repository, ".gitignore"), "node_modules/\n");
+    await writeFile(path.join(repository, "index.ts"), "export const value = 1;\n");
+    await git(repository, ["add", "."]); await git(repository, ["commit", "-m", "Synthetic candidate"]);
+    return { repository, head: (await git(repository, ["rev-parse", "HEAD"])).stdout.trim() };
+  }
+
+  it("reports a clean candidate as CLEAN and ignores factory-owned and ignored paths", async () => {
+    const { repository, head } = await candidateRepository();
+    await mkdir(path.join(repository, "node_modules"), { recursive: true });
+    await writeFile(path.join(repository, "node_modules", "ignored.js"), "ignored\n");
+    await mkdir(path.join(repository, ".mission-control"), { recursive: true });
+    await writeFile(path.join(repository, ".mission-control", "owned.json"), "{}\n");
+    await expect(inspectFactoryCandidateHygiene(repository, head)).resolves.toEqual({ status: "CLEAN" });
+    await expect(assertFactoryCandidateUnchanged(repository, head)).resolves.toBeUndefined();
+  });
+
+  it("names bounded offending paths without file contents when the candidate leaves changes behind", async () => {
+    const { repository, head } = await candidateRepository();
+    await mkdir(path.join(repository, "dist"), { recursive: true });
+    for (let index = 0; index < 24; index += 1) {
+      await writeFile(path.join(repository, "dist", `chunk-${String(index).padStart(2, "0")}.js`), "SECRET-LOOKING-CONTENT\n");
+    }
+    await writeFile(path.join(repository, "index.ts"), "export const value = 2;\n");
+    const hygiene = await inspectFactoryCandidateHygiene(repository, head);
+    expect(hygiene).toMatchObject({ status: "DIRTY", totalEntries: 25, truncated: true });
+    if (hygiene.status !== "DIRTY") throw new Error("expected dirty hygiene");
+    expect(hygiene.entries).toHaveLength(20);
+    expect(hygiene.entries).toContain(" M index.ts");
+    expect(hygiene.entries).toContain("?? dist/chunk-00.js");
+    expect(JSON.stringify(hygiene)).not.toContain("SECRET-LOOKING-CONTENT");
+
+    const failure = await assertFactoryCandidateUnchanged(repository, head).catch((error: Error) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(/^Verification left repository changes behind \(25 paths:  M index\.ts, \?\? dist\/chunk-00\.js, /);
+    expect((failure as Error).message).toContain("?? dist/chunk-00.js");
+    expect((failure as Error).message).toContain("and 5 more");
+    expect((failure as Error).message).not.toContain("SECRET-LOOKING-CONTENT");
+    expect((failure as Error).message.length).toBeLessThanOrEqual(2_000);
+  });
+
+  it("keeps a changed candidate HEAD a hard integrity failure even when the tree is also dirty", async () => {
+    const { repository, head } = await candidateRepository();
+    await writeFile(path.join(repository, "index.ts"), "export const value = 3;\n");
+    await git(repository, ["commit", "-am", "Verifier-authored commit"]);
+    await writeFile(path.join(repository, "leftover.tmp"), "x\n");
+    await expect(inspectFactoryCandidateHygiene(repository, head)).rejects.toThrow(/Verification changed the candidate commit/);
+    await expect(assertFactoryCandidateUnchanged(repository, head)).rejects.toThrow(/Verification changed the candidate commit/);
+  });
+
+  it("bounds and sanitizes hostile path names", async () => {
+    const { repository, head } = await candidateRepository();
+    const deep = path.join(repository, "a".repeat(200), "b".repeat(200));
+    await mkdir(deep, { recursive: true });
+    await writeFile(path.join(deep, "escape\u001b[31m.txt"), "x\n");
+    const hygiene = await inspectFactoryCandidateHygiene(repository, head);
+    if (hygiene.status !== "DIRTY") throw new Error("expected dirty hygiene");
+    expect(hygiene.entries[0].length).toBeLessThanOrEqual(200);
+    expect(hygiene.entries[0]).not.toMatch(/[\u0000-\u001f\u007f]/);
   });
 });
 
