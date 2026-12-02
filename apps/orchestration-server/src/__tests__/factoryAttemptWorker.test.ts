@@ -689,7 +689,7 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
     const executeImplementation = vi.fn(async () => {
       throw new Error("Implementation adapter must not run for verification Attempts.");
     });
-    const adapter = new CodexV1ExecutorAdapter("codex-fixture", executeImplementation as any);
+    const adapter = new CodexV1ExecutorAdapter("codex-fixture", executeImplementation as any, undefined, { platform: "darwin", arch: "arm64" });
     const dependencies: FactoryAttemptWorkerDependencies = {
       ensureFactoryWorktree,
       ensureVerificationWorktree,
@@ -1081,6 +1081,8 @@ async function runFixture(
     "codex-fixture",
     executeCodex,
     async () => CODEX_V1_RUNTIME_ARTIFACT.executableSha256,
+    // Simulates the admitted darwin-arm64 worker host on any test platform.
+    { platform: "darwin", arch: "arm64" },
   );
   const identifiedAdapter = options.harness ? withHarnessIdentity(codexAdapter, options.harness) : codexAdapter;
   const adapter = fabAdapter ?? withV2RuntimeProvenance(

@@ -1,18 +1,25 @@
 import { execFile } from "node:child_process";
-import { access, chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CODEX_PINNED_NATIVE_DIGESTS,
   CODEX_WORKSPACE_PERMISSION_PROFILE,
   CodexV1ExecutorAdapter,
   codexChildEnvironment,
+  codexHostRuntimeArtifact,
+  codexNativeExecutable,
   codexOwnedProcessGroupExists,
+  codexPinnedNativeDigest,
   commandArguments,
+  executableDigest,
 } from "../codexExecutorAdapter.js";
 import {
   CODEX_V1_RUNTIME_ARTIFACT,
+  harnessRuntimeArtifactDigest,
   type ExecutorRequest,
   type HarnessExecutionContext,
 } from "@mission-control/workflow-engine";
@@ -99,7 +106,7 @@ describe("CodexV1ExecutorAdapter", () => {
   it("translates an exact reasoning effort and echoes the complete frozen route in provenance", async () => {
     const repositoryRoot = await gitRepository();
     const runner = vi.fn().mockResolvedValue(completion());
-    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest);
+    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, DARWIN_ARM64);
     const exactRequest = {
       ...request,
       repositoryRoot,
@@ -152,7 +159,7 @@ describe("CodexV1ExecutorAdapter", () => {
   it("rejects an unsupported hard token cap before starting the producing process", async () => {
     const repositoryRoot = await gitRepository();
     const runner = vi.fn().mockResolvedValue(completion());
-    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest);
+    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, DARWIN_ARM64);
     try {
       const result = await executeAdapter(adapter, {
         ...request,
@@ -173,7 +180,7 @@ describe("CodexV1ExecutorAdapter", () => {
   it("emits structured events without putting diagnostics or secrets in successful metadata", async () => {
     const repositoryRoot = await gitRepository();
     const runner = vi.fn().mockResolvedValue(completion());
-    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest);
+    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, DARWIN_ARM64);
     const events: any[] = [];
     const result = await executeAdapter(adapter, {
       ...request,
@@ -197,7 +204,7 @@ describe("CodexV1ExecutorAdapter", () => {
     const runner = vi.fn(({ signal }) => new Promise((_resolve, reject) => {
       signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
     }));
-    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest);
+    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, DARWIN_ARM64);
     const prepared = await adapter.prepare({
       ...request,
       repositoryRoot,
@@ -364,7 +371,7 @@ wait
     await chmod(executable, 0o700);
 
     try {
-      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest);
+      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest, DARWIN_ARM64);
       const started = vi.fn();
       const terminated = vi.fn();
       const prepared = await adapter.prepare({
@@ -414,7 +421,7 @@ printf '%s\n' '{"type":"thread.started"}' '{"type":"turn.completed","usage":{"in
     await chmod(executable, 0o700);
 
     try {
-      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest);
+      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest, DARWIN_ARM64);
       const started = vi.fn();
       const terminated = vi.fn();
       const result = await executeAdapter(adapter, {
@@ -470,7 +477,7 @@ exit ${exitCode}
     await chmod(executable, 0o700);
 
     try {
-      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest);
+      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest, DARWIN_ARM64);
       const started = vi.fn();
       const terminated = vi.fn();
       const startedAt = Date.now();
@@ -514,7 +521,7 @@ setInterval(() => {}, 1000);
       await chmod(executable, 0o700);
       const started = vi.fn();
       const terminated = vi.fn();
-      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest);
+      const adapter = new CodexV1ExecutorAdapter(executable, undefined, resolvePinnedExecutableDigest, DARWIN_ARM64);
       const prepared = await adapter.prepare({ ...request, repositoryRoot, workingDirectory: repositoryRoot,
         timeoutMs: mode === "timeout" ? 1_000 : 15_000,
       }, { emit: () => undefined, processObserver: { started, terminated } });
@@ -574,3 +581,181 @@ async function executeAdapter(
     await adapter.cleanup(handle);
   }
 }
+
+// Native digest of @openai/codex@0.146.0-linux-x64 (vendor/x86_64-unknown-linux-musl/bin/codex),
+// recorded by the remote-sandbox image qualification. Used here only as an
+// identity that is NOT admitted for any persistent-worker host.
+const LINUX_X64_CODEX_0_146_0_NATIVE_SHA256 = "2e863156ed35ecc5253b1e2f907a9143077b9f7cb51942070c61996471ff6e04";
+const LINUX_ARM64_CODEX_0_146_0_NATIVE_SHA256 = "cb5e8cb8a333a408ce6adbe0d4fad1845c69772c2216af7c1f88c98a11460dc6";
+// Qualified exe.dev remote-sandbox image (remote-sandbox-final-blocker-qualification-v1).
+const REMOTE_IMAGE_DIGEST = "sha256:41a66f1d6f7b90618a6c58fb9a1a336ef69ab2794fc1322233e4a5d9788782b8";
+const DARWIN_ARM64 = { platform: "darwin", arch: "arm64" } as const;
+const LINUX_X64 = { platform: "linux", arch: "x64" } as const;
+const LINUX_ARM64 = { platform: "linux", arch: "arm64" } as const;
+const DARWIN_X64 = { platform: "darwin", arch: "x64" } as const;
+
+async function npmCodexLayout() {
+  const root = await mkdtemp(path.join(tmpdir(), "mc-codex-layout-"));
+  const modules = path.join(root, "node_modules");
+  const wrapper = path.join(modules, "@openai", "codex", "bin", "codex.js");
+  await mkdir(path.dirname(wrapper), { recursive: true });
+  await writeFile(wrapper, "#!/usr/bin/env node\n");
+  const native = async (base: string, packageName: string, triple: string, content: string) => {
+    const packageRoot = path.join(base, "@openai", packageName);
+    const binary = path.join(packageRoot, "vendor", triple, "bin", "codex");
+    await mkdir(path.dirname(binary), { recursive: true });
+    await writeFile(path.join(packageRoot, "package.json"), "{}\n");
+    await writeFile(binary, content);
+    return binary;
+  };
+  const nestedModules = path.join(modules, "@openai", "codex", "node_modules");
+  return {
+    root,
+    wrapper,
+    hoistedLinuxX64: await native(modules, "codex-linux-x64", "x86_64-unknown-linux-musl", "linux-x64-native"),
+    nestedLinuxArm64: await native(nestedModules, "codex-linux-arm64", "aarch64-unknown-linux-musl", "linux-arm64-native"),
+    hoistedDarwinArm64: await native(modules, "codex-darwin-arm64", "aarch64-apple-darwin", "darwin-hoisted"),
+    nestedDarwinArm64: await native(nestedModules, "codex-darwin-arm64", "aarch64-apple-darwin", "darwin-nested"),
+  };
+}
+
+async function versionOnlyCodex() {
+  const root = await mkdtemp(path.join(tmpdir(), "mc-codex-health-"));
+  const executable = path.join(root, "codex");
+  // Reports the evaluated version but fails every other command, so a host
+  // that clears the digest gate is stopped by the containment probe, never READY.
+  await writeFile(executable, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.146.0"; exit 0; fi\nexit 3\n');
+  await chmod(executable, 0o700);
+  return { root, executable };
+}
+
+describe("Codex native runtime platform binding", () => {
+  it("keys evaluated native digests by Codex version and exact host platform", () => {
+    expect(CODEX_PINNED_NATIVE_DIGESTS).toEqual({
+      "0.146.0": { "darwin-arm64": CODEX_V1_RUNTIME_ARTIFACT.executableSha256 },
+    });
+    expect(codexPinnedNativeDigest("0.146.0", DARWIN_ARM64)).toBe(CODEX_V1_RUNTIME_ARTIFACT.executableSha256);
+    for (const target of [LINUX_X64, LINUX_ARM64, DARWIN_X64, { platform: "win32", arch: "x64" }] as const) {
+      expect(codexPinnedNativeDigest("0.146.0", target)).toBeUndefined();
+    }
+    expect(codexPinnedNativeDigest("0.163.0", DARWIN_ARM64)).toBeUndefined();
+    expect(codexPinnedNativeDigest("toString", DARWIN_ARM64)).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === "win32")("resolves the native binary the npm wrapper launches for each supported platform", async () => {
+    const layout = await npmCodexLayout();
+    try {
+      expect(await codexNativeExecutable(layout.wrapper, LINUX_X64)).toBe(layout.hoistedLinuxX64);
+      expect(await codexNativeExecutable(layout.wrapper, LINUX_ARM64)).toBe(layout.nestedLinuxArm64);
+      // Node resolves the nested platform package before a hoisted one.
+      expect(await codexNativeExecutable(layout.wrapper, DARWIN_ARM64)).toBe(layout.nestedDarwinArm64);
+      // Unsupported platform: the wrapper itself is digested and can never match a pin.
+      expect(await codexNativeExecutable(layout.wrapper, DARWIN_X64)).toBe(layout.wrapper);
+      expect(await codexNativeExecutable(layout.wrapper, { platform: "linux", arch: "ia32" })).toBe(layout.wrapper);
+      // No platform package installed: nothing to digest, so the gate fails closed.
+      const bareRoot = await mkdtemp(path.join(tmpdir(), "mc-codex-bare-"));
+      try {
+        const bareWrapper = path.join(bareRoot, "node_modules", "@openai", "codex", "bin", "codex.js");
+        await mkdir(path.dirname(bareWrapper), { recursive: true });
+        await writeFile(bareWrapper, "#!/usr/bin/env node\n");
+        expect(await codexNativeExecutable(bareWrapper, LINUX_X64)).toBeNull();
+        expect(await executableDigest(bareWrapper, LINUX_X64)).toBeNull();
+      } finally {
+        await rm(bareRoot, { recursive: true, force: true });
+      }
+      const direct = layout.hoistedLinuxX64;
+      expect(await codexNativeExecutable(direct, LINUX_X64)).toBe(direct);
+      expect(await executableDigest(layout.wrapper, LINUX_X64))
+        .toBe(createHash("sha256").update("linux-x64-native").digest("hex"));
+    } finally {
+      await rm(layout.root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32").each([LINUX_X64, LINUX_ARM64, DARWIN_X64])(
+    "never reuses the darwin-arm64 evaluation for a %o host",
+    async (target) => {
+      const { root, executable } = await versionOnlyCodex();
+      try {
+        const macDigest = vi.fn(async () => CODEX_V1_RUNTIME_ARTIFACT.executableSha256);
+        const health = await new CodexV1ExecutorAdapter(executable, vi.fn() as any, macDigest, target).health();
+        expect(health).toMatchObject({ status: "UNAVAILABLE", details: expect.stringMatching(/evaluated platform digest/) });
+        expect(macDigest).toHaveBeenCalledWith(executable, target);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")("keeps a Linux host UNAVAILABLE without its own pinned digest", async () => {
+    const { root, executable } = await versionOnlyCodex();
+    try {
+      const linuxDigest = async () => LINUX_X64_CODEX_0_146_0_NATIVE_SHA256;
+      await expect(new CodexV1ExecutorAdapter(executable, vi.fn() as any, linuxDigest, LINUX_X64).health())
+        .resolves.toMatchObject({ status: "UNAVAILABLE", details: expect.stringMatching(/evaluated platform digest/) });
+      // Control: the admitted platform clears the digest gate and reaches the containment probe.
+      await expect(new CodexV1ExecutorAdapter(executable, vi.fn() as any, resolvePinnedExecutableDigest, DARWIN_ARM64).health())
+        .resolves.toMatchObject({ status: "UNAVAILABLE", details: expect.stringMatching(/containment probe/) });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("binds admission to the platform executable so a Linux artifact cannot satisfy a Mac-qualified profile", async () => {
+    const linuxArtifact = { ...CODEX_V1_RUNTIME_ARTIFACT, executableSha256: LINUX_X64_CODEX_0_146_0_NATIVE_SHA256 };
+    expect(harnessRuntimeArtifactDigest(linuxArtifact)).not.toBe(harnessRuntimeArtifactDigest(CODEX_V1_RUNTIME_ARTIFACT));
+    const runner = vi.fn().mockResolvedValue(completion());
+    const adapter = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, async () => LINUX_X64_CODEX_0_146_0_NATIVE_SHA256, LINUX_X64);
+    // The host's own binary matches its identity but is not admitted for local execution.
+    expect(adapter.capabilities().runtimeArtifact).toEqual(linuxArtifact);
+    await expect(adapter.prepare(request, { emit: () => undefined })).rejects.toThrow(/frozen runtime-artifact identity/);
+    // Mac evidence on a Linux host is refused too.
+    const reused = new CodexV1ExecutorAdapter("/tmp/codex", runner as any, resolvePinnedExecutableDigest, LINUX_X64);
+    await expect(reused.prepare(request, { emit: () => undefined })).rejects.toThrow(/frozen runtime-artifact identity/);
+    expect(runner).not.toHaveBeenCalled();
+  });
+
+  it("advertises the runtime identity of its own platform, never the darwin identity elsewhere", () => {
+    const advertised = (target: { platform: string; arch: string }) =>
+      new CodexV1ExecutorAdapter("/tmp/codex", vi.fn() as any, undefined, target).capabilities().runtimeArtifact;
+    expect(advertised(DARWIN_ARM64)).toEqual(CODEX_V1_RUNTIME_ARTIFACT);
+    expect(advertised(LINUX_X64)).toEqual({ ...CODEX_V1_RUNTIME_ARTIFACT, executableSha256: LINUX_X64_CODEX_0_146_0_NATIVE_SHA256 });
+    expect(advertised(LINUX_ARM64)).toEqual({ ...CODEX_V1_RUNTIME_ARTIFACT, executableSha256: LINUX_ARM64_CODEX_0_146_0_NATIVE_SHA256 });
+    for (const target of [LINUX_X64, LINUX_ARM64]) {
+      expect(harnessRuntimeArtifactDigest(advertised(target))).not.toBe(harnessRuntimeArtifactDigest(CODEX_V1_RUNTIME_ARTIFACT));
+    }
+    expect(() => advertised(DARWIN_X64)).toThrow(/no codex\/v1 runtime identity for darwin-x64/);
+    for (const [version, pins] of Object.entries(CODEX_PINNED_NATIVE_DIGESTS)) {
+      for (const [platformKey, digest] of Object.entries(pins)) {
+        const [platform, arch] = platformKey.split("-");
+        expect(codexHostRuntimeArtifact({ platform, arch }, version).executableSha256).toBe(digest);
+      }
+    }
+  });
+
+  it("runs remote-only without a local runtime and refuses local execution", async () => {
+    const runner = vi.fn().mockResolvedValue(completion());
+    const resolver = vi.fn(async () => LINUX_X64_CODEX_0_146_0_NATIVE_SHA256);
+    const adapter = new CodexV1ExecutorAdapter("codex", runner as any, resolver, LINUX_X64, { remoteOnlyImageDigest: REMOTE_IMAGE_DIGEST });
+    const capabilities = adapter.capabilities();
+    expect(capabilities.executionBackends).toEqual(["remote-sandbox"]);
+    expect(capabilities.runtimeArtifact).toEqual({
+      schemaVersion: "harness-runtime-artifact/v1",
+      kind: "CONTAINER_IMAGE",
+      name: "codex-image",
+      version: "0.146.0",
+      executableSha256: null,
+      imageDigest: REMOTE_IMAGE_DIGEST,
+    });
+    await expect(adapter.prepare(request, { emit: () => undefined })).rejects.toThrow(/remote-only/);
+    expect(resolver).not.toHaveBeenCalled();
+    expect(runner).not.toHaveBeenCalled();
+    expect(adapter.createRemoteInvocation(request,
+      { repositoryRoot: "/var/lib/mission-control/attempt/repository", resultPath: "/var/lib/mission-control/attempt/executor-result.json" }).command)
+      .toBe("codex");
+    for (const invalid of ["", "sha256:abc", `sha256:${"A".repeat(64)}`, "a".repeat(64)]) {
+      expect(() => new CodexV1ExecutorAdapter("codex", undefined, undefined, LINUX_X64, { remoteOnlyImageDigest: invalid }))
+        .toThrow(/remote-only image digest/);
+    }
+  });
+});
