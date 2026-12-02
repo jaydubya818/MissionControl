@@ -2409,6 +2409,7 @@ function RequestRevisionDialog({
   const [allowedPathsText, setAllowedPathsText] = useState("");
   const [deniedPathsText, setDeniedPathsText] = useState("");
   const [allowSchemaChanges, setAllowSchemaChanges] = useState(false);
+  const [allowDependencyChanges, setAllowDependencyChanges] = useState(false);
   const [authoritySurfaces, setAuthoritySurfaces] = useState<string[]>([]);
   const [authorityReason, setAuthorityReason] = useState("");
   const [verificationCommands, setVerificationCommands] = useState<Array<{
@@ -2420,6 +2421,7 @@ function RequestRevisionDialog({
 
   useEffect(() => {
     if (!open || !workOrder) return;
+    setAllowDependencyChanges(Boolean(workOrder.changeBudget?.allowDependencyChanges));
     setAuthoritySurfaces(workOrder.verificationContract?.authorityPolicy?.allowedSurfaceMutations ?? []);
     setAuthorityReason(workOrder.verificationContract?.authorityPolicy?.reason ?? "");
     setDesiredOutcome(workOrder.desiredOutcome ?? "");
@@ -2464,7 +2466,7 @@ function RequestRevisionDialog({
               allowedSurfaceMutations: authoritySurfaces as any,
               reason: authorityReason.trim(),
             }
-          : undefined,
+          : workOrder.verificationContract.authorityPolicy,
         checks: (workOrder.verificationContract.checks ?? []).map((check: any, index: number) => {
           const draft = parsedVerificationCommands[index];
           if (!draft || !draft.parsedArgs.ok) return check;
@@ -2548,6 +2550,10 @@ function RequestRevisionDialog({
             <label className="flex items-start gap-2 rounded-lg border border-[var(--panel-line)] bg-background/40 p-3 text-sm">
               <input type="checkbox" className="mt-0.5" checked={allowSchemaChanges} onChange={(event) => setAllowSchemaChanges(event.target.checked)} />
               <span><span className="font-medium text-foreground">Allow schema changes</span><span className="mt-0.5 block text-xs text-muted-foreground">Required only when the approved outcome explicitly includes a bounded schema change.</span></span>
+            </label>
+            <label className="flex items-start gap-2 rounded-lg border border-[var(--panel-line)] bg-background/40 p-3 text-sm">
+              <input type="checkbox" className="mt-0.5" aria-label="Allow dependency changes" checked={allowDependencyChanges} onChange={(event) => setAllowDependencyChanges(event.target.checked)} />
+              <span><span className="font-medium text-foreground">Allow dependency changes</span><span className="mt-0.5 block text-xs text-muted-foreground">Required for a greenfield repository where creating the package manifest and lockfile is the work. Verification-authority files stay separately governed.</span></span>
             </label>
           </div>
           {verificationCommands.length > 0 ? (
@@ -2644,7 +2650,7 @@ function RequestRevisionDialog({
               prohibitedCommandClasses: workOrder.changeBudget?.prohibitedCommandClasses ?? [],
               allowSchemaChanges,
               allowMigrations: Boolean(workOrder.changeBudget?.allowMigrations),
-              allowDependencyChanges: Boolean(workOrder.changeBudget?.allowDependencyChanges),
+              allowDependencyChanges,
               allowInfrastructureChanges: Boolean(workOrder.changeBudget?.allowInfrastructureChanges),
             },
           })} disabled={creating || !changeSummary.trim() || !reason.trim() || !hasValidTotalCostCap || hasInvalidVerificationCommand || authorityAllowanceInvalid}>{creating ? "Saving…" : "Request revision"}</Button>
