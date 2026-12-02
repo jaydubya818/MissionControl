@@ -55,3 +55,44 @@ Any later change that needs a contract bump must take 74 or higher on this branc
 - PR #251's launcher fix (`scripts/factory-worker-launch.sh`) and
   `docs/qualification/autonomous-factory-roadmap.md` are retained.
 - `@hono/node-server` stays at 2.1.11; `hono` is 4.13.22 (PR #248).
+
+## `integrate/hosted-v2`: #251 workstreams and PR #255 on the hosted line (contract 74)
+
+Local branch `integrate/hosted-v2` = this branch + the updated #251 branch (workstreams from
+PRs #253/#254/#256/#257) + PR #255. Not pushed or deployed.
+
+Workstream production changes confirmed present and identical to the #251 diffs:
+service identity binding in `serviceCommands.authorize` (the only path that authenticates the
+worker service identity; the Sofie/enterprise envelope paths authenticate per-connection
+identities already bound to the connection's project and `connection:<id>` repository),
+own-lease reclaim in `factory/attempts.claimInternal`, `operatorControls.setMode` scope
+containment, and the `factory/metaLoop` promotion gate and terminal-proposal reopen guard.
+
+Test port decisions:
+
+- The six workstream suites use `support/domainFunctions.fixture` like the other
+  domain-handler suites. The fixture now keeps the production `serviceAttemptAction` and
+  `serviceInternalAction`, and its service-internal query/mutation doubles keep the declared
+  capability gate; only Mission-scoped authority resolution is omitted.
+- `serviceIdentityBinding` discovers commands declared with `action` or
+  `serviceAttemptAction`; all 35 worker commands are covered.
+- Replay receipts: the hosted line (`02c9f26`) detects a replay or repeated refusal without
+  writing to the existing receipt. The base line's replay counter expectations
+  (`attemptCount: 2`, `replayDetectedAt`) were replaced with "single unmodified receipt, no
+  write during replay". Side-effect-once assertions are unchanged.
+
+Hosted-line fix: Attempt commands refused after the service claim is bound (scope mismatch,
+invalid payload) now record their DENIED receipt. Previously the claim was carried into the
+capability-less `serviceCommands:deny`, which threw `SERVICE_EFFECT_NOT_ALLOWED`
+(`convex/__tests__/serviceAttemptDenialReceipt.test.ts`).
+
+Leads for the primary session (not changed here):
+
+- `claimInternal` reads through the handler's database. Under service authority the
+  Mission-scoped view hides other Attempts' `workflowRuns`, so the worker capacity count
+  (`by_status` RUNNING) and the own-lease execution-evidence check may see fewer rows than
+  exist. Both are enforcement reads and should use `missionAuthorityDatabase`. Needs
+  confirmation against the real-database isolation suite.
+- `authorize()` reports any exception after HMAC verification, including
+  `bindServiceAttempt` failures, as `payload-json-invalid`.
+- The hosted replay path keeps no replay telemetry on the receipt.
