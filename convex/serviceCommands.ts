@@ -1296,7 +1296,7 @@ async function authorize(ctx: any, candidate: ServiceCommandEnvelope, payloadJso
   }
   // Opt-in binding of the service identity to projects/repositories; unset keeps legacy behavior.
   const binding = evaluateServiceIdentityBinding(process.env.MISSION_CONTROL_SERVICE_BINDINGS, candidate);
-  if (!binding.allowed) {
+  if ("reason" in binding) {
     await ctx.runMutation(internal.serviceCommands.deny, { envelope: candidate, signatureStatus: "VALID", reason: binding.reason });
     throw new Error(`Service command denied (${binding.reason}).`);
   }
