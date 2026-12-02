@@ -19,8 +19,10 @@ import {
   factoryAttemptRequiresReplacementOnClaim,
   factoryAttemptSourceBindingMatches,
   factoryExecutorIdentity,
+  factoryLeaseHasExecutionEvidence,
   factoryLeaseMatchesCurrentRegistration,
   frozenFactorySourceRevision,
+  isOwnActiveLeaseRetry,
   lostFactoryAttemptFailure,
   renewAttemptLease,
   validateFactoryPullRequestLineage,
@@ -753,6 +755,11 @@ export const claimInternal = internalMutation({
       return { claimed: false as const, reason: "lease-id-replay" };
     }
     let worker: { workerId: string; sessionId: string; generation: number } | undefined;
+    // D-5 (owner-approved 2026-11-29): a retried claim for the same live lease,
+    // worker and session may take back that lease only if nothing ran under it.
+    const ownLeaseRetry = isOwnActiveLeaseRetry({ lease: run.lease, leaseId: args.leaseId, ownerId: args.ownerId,
+      workerId: args.workerId, workerSessionId: args.workerSessionId, now });
+    const executionEvidence = ownLeaseRetry ? await factoryLeaseHasExecutionEvidence(ctx, run) : undefined;
     if (host.workerRuntime && !args.workerId && !args.workerSessionId) {
       return { claimed: false as const, reason: "worker-session-identity-required" };
     }
@@ -767,7 +774,8 @@ export const claimInternal = internalMutation({
         .withIndex("by_status", (q) => q.eq("status", "RUNNING"))
         .collect();
       const activeWorkerLeaseCount = countActiveFactoryWorkerLeases({
-        runs: runningAttempts,
+        // The lease being taken back is the same slot, not an additional one.
+        runs: ownLeaseRetry ? runningAttempts.filter((attempt) => attempt._id !== run._id) : runningAttempts,
         workerId: args.workerId,
         now,
       });
@@ -830,8 +838,10 @@ export const claimInternal = internalMutation({
       worker,
       leaseDurationMs: args.leaseDurationMs,
       now,
+      executionEvidence,
     });
     if (!decision.ok) return { claimed: false as const, reason: decision.reason };
+    const resumedOwnLease = "resumed" in decision && decision.resumed === true;
     if (offline) {
       if (run.factoryContinuation) throw new Error("Offline claims cannot carry publication continuations.");
       if (offlineAttemptClaimWindowExpired({
@@ -1014,7 +1024,8 @@ export const claimInternal = internalMutation({
       ? { ...run.factoryContinuation, publicationPermitLeaseId: decision.lease.leaseId }
       : run.factoryContinuation;
     const claimedAt = now;
-    await ctx.db.patch(run._id, {
+    // A resumed own lease changes nothing: the committed claim state is returned as-is.
+    if (!resumedOwnLease) await ctx.db.patch(run._id, {
       status: "RUNNING",
       lease: decision.lease,
       runtimeDisposition: decision.reclaimed ? "RECOVERABLE" : undefined,
@@ -1038,7 +1049,7 @@ export const claimInternal = internalMutation({
       executionBindingDigest: run.executionManifestDigest,
       executorInvocationId: run.executorInvocationId ?? `${run.runId}:${args.leaseId}`,
     });
-    if (run.attemptPurpose === "VERIFICATION") {
+    if (run.attemptPurpose === "VERIFICATION" && !resumedOwnLease) {
       const verificationRun = await ctx.db.query("verificationRuns")
         .withIndex("by_run", (q: any) => q.eq("workflowRunId", run._id))
         .first();
@@ -1069,8 +1080,8 @@ export const claimInternal = internalMutation({
         executionProfile: executionProfileEvidence(run),
       },
     });
-    const trace = await ensureAttemptTrace(ctx, run);
-    await recordTraceObservation(ctx, trace, {
+    // A resumed own lease already recorded this selection; re-upserting it would rewrite history.
+    if (!resumedOwnLease) await recordTraceObservation(ctx, await ensureAttemptTrace(ctx, run), {
       idempotencyKey: `executor-selection:${run.runId}:${args.leaseId}`,
       type: "EVENT",
       name: "Executor selected",
