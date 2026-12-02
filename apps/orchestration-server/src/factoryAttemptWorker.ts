@@ -31,7 +31,7 @@ import { evaluateVerificationAuthority } from "@mission-control/workflow-engine/
 import { HarnessAdapterRegistry, type HarnessRuntimeAdapter, type RegisteredHarnessAdapter } from "./harnessAdapterRegistry.js";
 import { ConvexActions, ConvexQueries } from "./convexCalls.js";
 import { createSignedServiceCommand } from "./serviceCommandClient.js";
-import { assertFactoryCandidateUnchanged, captureVerificationDocument, commitFactoryChanges, createFactorySourceBundle, ensureFactoryWorktree, ensureVerificationWorktree, inspectCandidateChange, listChangedFiles, materializeRemoteCandidate, materializeDeterministicCandidate, prepareFactoryDependencies, pushFactoryBranch } from "./factoryGitRuntime.js";
+import { assertFactoryCandidateUnchanged, captureVerificationDocument, commitFactoryChanges, createFactorySourceBundle, ensureFactoryWorktree, ensureVerificationWorktree, inspectCandidateChange, inspectFactoryCandidateHygiene, listChangedFiles, materializeRemoteCandidate, materializeDeterministicCandidate, prepareFactoryDependencies, pushFactoryBranch } from "./factoryGitRuntime.js";
 import { validateChangedFileScope } from "./factoryPathScope.js";
 import { createOrReusePullRequest, reconcilePublishedPullRequest, loadGithubAppPrivateKey, mintInstallationToken } from "./githubAppRuntime.js";
 import { executeIndependentVerification, evaluateVerificationPolicyRejection } from "./factoryVerification.js";
@@ -202,6 +202,7 @@ export interface FactoryAttemptWorkerDependencies {
   commitFactoryChanges: typeof commitFactoryChanges;
   inspectCandidateChange: typeof inspectCandidateChange;
   assertFactoryCandidateUnchanged: typeof assertFactoryCandidateUnchanged;
+  inspectFactoryCandidateHygiene?: typeof inspectFactoryCandidateHygiene;
   executeIndependentVerification: typeof executeIndependentVerification;
   loadGithubAppPrivateKey: typeof loadGithubAppPrivateKey;
   getGithubAppId: () => string | undefined;
@@ -1707,7 +1708,11 @@ export class FactoryAttemptWorker {
       repositoryRoot: input.claim.worktree,
       signal: input.controller.signal,
     });
-    await this.dependencies.assertFactoryCandidateUnchanged(input.claim.worktree, subject.candidateSha);
+    // A moved HEAD still throws (integrity failure). Files left behind by
+    // candidate-controlled commands with an unchanged HEAD are a candidate
+    // defect: reported with the verdict so the server can never VERIFY it.
+    const candidateHygiene = await (this.dependencies.inspectFactoryCandidateHygiene ?? inspectFactoryCandidateHygiene)(
+      input.claim.worktree, subject.candidateSha);
     if (subject.version === 2) {
       const after = await this.dependencies.inspectCandidateChange(input.claim.worktree, subject.baseSha);
       if (after.sourceRevision !== subject.baseSha || after.candidateRevision !== subject.candidateSha
@@ -1734,6 +1739,7 @@ export class FactoryAttemptWorker {
         ...isolationWithoutDigest,
         rootBindingDigest: verificationIsolationBindingDigest(isolationWithoutDigest),
       },
+      candidateHygiene,
       terminal: { status: "COMPLETED" },
     });
   }

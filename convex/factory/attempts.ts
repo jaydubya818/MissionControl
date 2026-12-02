@@ -63,6 +63,7 @@ import { deriveVerificationIndependence } from "@mission-control/workflow-engine
 import { requireRepositoryDispatchAdmission } from "./incidentControls";
 import { persistPolicyV2Evaluation } from "../lib/policyV2EvaluationPersistence";
 import {
+  candidateHygieneDefects,
   compilePolicyV2VerificationPlan,
   effectivePolicyV2VerificationChecks,
 } from "../lib/policyV2Verification";
@@ -659,6 +660,32 @@ export const claimInternal = serviceInternalMutation(["attempts.claim", "verific
       }
     }
     if (!workOrder || workOrder.currentExecutionRunId !== run._id || workOrder.currentRevisionNumber !== run.workOrderRevisionNumber) {
+      if (workOrder && run.status === "PENDING" && !run.lease) {
+        // A never-claimed Attempt bound to a superseded Work Order revision can never run:
+        // retire it terminally instead of failing every worker poll forever.
+        const supersededReason = "Factory attempt was superseded by a newer Work Order revision before it was claimed.";
+        await ctx.db.patch(run._id, {
+          status: "CANCELED",
+          completedAt: now,
+          failureReason: supersededReason,
+          lease: undefined,
+          executionPhase: "TERMINAL",
+          steps: reconcileTerminalWorkflowSteps(run.steps, "CANCELED", supersededReason, now),
+        });
+        await insertEvent(ctx, run, {
+          idempotencyKey: `attempt-superseded:${run.runId}`,
+          eventType: "RUN_CANCELED",
+          workflowStep: "claim",
+          actor: `service:${args.ownerId}`,
+          status: "CANCELED",
+          startedAt: run.startedAt,
+          endedAt: now,
+          errorSummary: supersededReason,
+          commandSummary: supersededReason,
+        });
+        await finishAttemptTrace(ctx, run, { status: "CANCELED", completedAt: now, failureReason: supersededReason });
+        return { claimed: false as const, reason: "superseded-by-revision", disposition: "CANCELLED" as const };
+      }
       throw new Error("Factory attempt is no longer the current Work Order revision.");
     }
     const repositoryDataClassification = normalizeRepositoryDataClassification(repository.dataClassification);
@@ -2133,6 +2160,8 @@ export const reportVerificationInternal = serviceInternalMutation(["verification
     if (!packet || !Array.isArray(packet.checks) || !isolation) {
       throw new Error("Completed Verification Attempt requires exact check evidence and an isolation attestation.");
     }
+    // Validated before any write. Offline reports cannot carry it (exact key set above).
+    const candidateDefects = candidateHygieneDefects(args.packet.candidateHygiene);
     if (workOrder.currentRevisionNumber !== sourceAttempt.workOrderRevisionNumber
       || workOrder.currentExecutionRunId !== run._id || !candidateSourceCanBeVerified(sourceAttempt)) {
       throw new Error("Verification result no longer belongs to the current candidate Attempt.");
@@ -2330,7 +2359,7 @@ export const reportVerificationInternal = serviceInternalMutation(["verification
     }
     const { decision, receiptId, normalizedResults, validUntil } = await persistPolicyV2Evaluation(ctx, {
       workOrder, plan, packet, evidenceIdsByCheck, evidenceEnvelopeIds, evidenceInputs,
-      independence, isolation, verificationRun, run, sourceAttempt, now, ownerId: args.ownerId,
+      independence, isolation, verificationRun, run, sourceAttempt, now, ownerId: args.ownerId, candidateDefects,
       receiptMetadata: { policyVersion: 2, serverDerivedIndependence: true,
         ...(offlineResult ? { qualificationOnly: true, evidenceOrigin: "CONTROL_FIXTURE", authority: "NONE", behavioralPass: false,
           retainedResponseArtifactId: retainedOfflineArtifact._id, retainedResponseDigest: retainedOffline!.packetDigest } : {}),

@@ -3,7 +3,7 @@
 Living record for the nine-phase program (Mission Control → MyEve/Sofie).
 Resume from this file, not from chat history. Companion record for PR #251:
 [2026-11-28 qualification continuation](../reviews/2026-11-28-factory-qualification-continuation.md).
-No secret values belong here. Last updated: 2026-11-28 (session 2).
+No secret values belong here. Last updated: 2026-12-02 (session 3; see the final section).
 
 ## Ownership
 
@@ -23,9 +23,11 @@ Commit rules (AGENTS.md): operator's Git identity, no AI co-author trailers.
 | Phase | Status | Basis |
 | --- | --- | --- |
 | 0 Security/runtime blockers | PASS | exact candidate `d0d0282`: 15/15 CI checks pass; hono 2.1.11 independently verified; Codex launcher defect fixed and re-verified (below). Known gaps, not blockers: no repo test binds `startServer()`, MCP transport over HTTP not exercised, Vercel Node 26.x setting unverified |
-| 1 Hosted control plane | IN PROGRESS | deployment and UI live; bootstrap vars set (this session); **owner Clerk sign-in pending** |
-| 2 Mac worker admission | BLOCKED | needs Phase 1 bootstrap, then Project/Repository/Factory Version bindings |
-| 3–8 | NOT RUN | critical path; preparation only |
+| 1 Hosted control plane | PASS (qualification) | owner signed in; operator, Project, Repository, GitHub App connection and Factory Versions bound on `adept-goldfish-756` (2026-11-29..12-01) |
+| 2 Mac worker admission | PASS (qualification) | real Codex worker claims, heartbeats and executes Software and Verification Attempts (2026-12-01) |
+| 3 Canonical Mission intake | PASS | Mission 2 plan approved under the single-owner waiver; WO-001 admitted LOW/$4 |
+| 4 Build, verify, deliver | IN PROGRESS | candidates are produced by the real worker; independent verification runs and enforces; **no candidate has passed yet** (see session 3) |
+| 5–8 | NOT RUN | preparation only |
 
 ## Corrections to earlier record
 
@@ -61,10 +63,10 @@ verified until reproduced or cited to source.
 
 | Category | Entries |
 | --- | --- |
-| Human owner | none yet after workload submission (no workload submitted) |
-| External Claude | session 1: hono pin, readiness diagnostic, environment provisioning; session 2: bootstrap variable correction, this record |
-| Factory-managed recovery / repair | none (no factory run) |
-| Governance approvals pending | none yet |
+| Human owner | GitHub App creation and install clicks (2026-11-29); approvals recorded in chat: single-owner self-approval waiver, WO-001 revision + HUMAN_REVIEW, Mission 2 plan, verifier workflow/agent/route/Factory creation, verification-authority allowance (rev 2), `.gitignore` constraint (rev 3), second repair attempt (2026-12-02) |
+| External Claude | session 1: hono pin, readiness diagnostic, environment provisioning; session 2: bootstrap correction, auth fix; session 3: waiver, Mission 2 re-plan, stale planning-run cancel (temp internal mutation, removed), verifier stack creation, GitHub/readiness re-verification, revisions 2 and 3, run cancel/reopen/re-dispatch |
+| Factory-managed recovery / repair | WO-001 attempt 1 (blocked by authority check), attempt 2 (dirty tree), attempt 3 (dirty tree); attempt 4 canceled as stale (revision 4); next dispatch waits on HUMAN_REVIEW for revision 4 |
+| Governance approvals pending | none open; every approval above was an explicit owner decision in chat |
 
 ## Blocker and smallest human action
 
@@ -195,3 +197,43 @@ Not done / needs the owner session: the post-sign-in restart, redeploy and
 worker-restart persistence checks, and the session-expiry check (a 90-day expiry
 cannot be demonstrated; only the configured value is verified).
 Vercel deployment protection (SSO) on the qualification project is unchanged.
+
+## Session 3: first real build and independent verification (2026-12-01 to 2026-12-02)
+
+Target: the to-do app (`mc-qualification-todo`), Mission 2, WO-001 (LOW, <= 1000
+lines, <= 14 files, $4 cap, plan estimate $5). Convex `adept-goldfish-756`.
+
+| Step | Result |
+| --- | --- |
+| Single-owner plan self-approval waiver (`MC_SINGLE_OWNER_SELF_APPROVAL_PROJECT_ID`, 618e284) | Used to approve Mission 2's plan; Mission 1 and its WorkOrders are unused leftovers |
+| WO-001 admission | revision forced to HIGH by recomputation at >1000 lines; resolved at 1000 lines (LOW); route cost policy needs plan `estimatedCostUsd` = WO `implementationPolicy.maxCostUsd`, so Mission 2 was re-planned with costs |
+| Planning queue | a stale queued run at the head of the FIFO blocked claims (`EXECUTION_PROFILE_IDENTITY_MISMATCH`); canceled with a temporary internal mutation, deployed, run, deleted and redeployed (qualification-only data fix) |
+| Attempt 1 (real Codex worker) | candidate produced; checkpoint CANDIDATE_READY |
+| Verification Factory | created read-only agent, VERIFICATION route/profile and Factory version; activation fails with target `QUALIFICATION` for persistent-worker versions ("exact offline composition"), so activate with **no target**; activation also requires a current GitHub App verification (stale after 24h: `githubAppConnections:verifyInstallation`) and a fresh `assessReadiness` (24h expiry; also gates implementation routing) |
+| Verification of attempt 1 | **BLOCKED** by the always-on verification-authority check: the greenfield candidate created `package.json` and `package-lock.json`. Correct behavior |
+| Revision 2 | frozen `authorityPolicy.allowedPaths = [package.json, package-lock.json]` with a stated reason; owner-approved. Narrower than a surface-wide allowance; tests, scripts, runner config and CI stay governed |
+| Verification of attempts 2 and 3 | **FAILED**: `npm run test:browser` builds into untracked `dist/`, and the verifier rejects any run that leaves the worktree dirty. Correct behavior |
+| Root cause of the repeat | revision 3 added a positive constraint (commit a `.gitignore`), but `compileFactoryPrompt` read only `constraints`, not `positiveConstraints`, so the builder never saw it (fixed in 8575703 by a sibling session; deployed, and the attempt-4 manifest prompt contains the constraint) |
+| Cancellation side effect | `workflowRuns:requestCancellation` on the paused candidate also moved the WorkOrder to CANCELED; recovered with `reopenWorkOrder`, which revokes all approvals, so a new HUMAN_REVIEW decision is needed before re-dispatch |
+| Attempt 4 | dispatched 2026-12-02 under revision 3, then made stale when the owner applied revision 4 (allow dependency changes: the change budget had forbidden the required `package.json`); canceled before the worker started it. WO-001 is reopened and waits on the owner's HUMAN_REVIEW approval of revision 4, then a fresh dispatch |
+
+Findings worth keeping:
+
+- Verification needs an ACTIVE `VERIFICATION` Factory for the repository.
+  Missing or failing dispatch errors surface only as "Independent verification
+  dispatch failed"; `factory/attempts:retryCandidateVerification` re-queues.
+- A run in `PAUSED` cannot be the `retryOf` target; it must be `FAILED` or
+  `CANCELED`, and a paused mutating attempt blocks dispatch
+  (`repository-mutation-already-active`).
+- Routing reports `EXHAUSTED` ("Factory readiness assessment is stale") when the
+  Factory's 24h assessment lapses; re-run `assessReadiness`.
+- The GitHub App private key was exposed in a transcript earlier; rotation
+  (new key, delete old, update Convex `GITHUB_APP_PRIVATE_KEY` and the local pem)
+  is still **pending**.
+- Still pending: authentication persistence checks (browser close, service
+  restart, redeploy, worker restart); port the waiver to
+  `integration/hosted-250-248-251`.
+
+Scorecard: independent verification runs end to end and fails closed; no
+candidate has been verified, delivered or accepted. Overall qualification:
+**not successful**. Publication, merge and acceptance remain human gates.

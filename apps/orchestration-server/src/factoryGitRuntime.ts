@@ -394,13 +394,73 @@ export async function releasePlanningWorktree(input: {
   await runGit(boundary.checkoutRoot, ["worktree", "remove", boundary.worktree]);
 }
 
-export async function assertFactoryCandidateUnchanged(worktree: string, expectedHead: string) {
+const CANDIDATE_HYGIENE_ENTRY_LIMIT = 20;
+const CANDIDATE_HYGIENE_ENTRY_LENGTH = 200;
+const CANDIDATE_HYGIENE_MESSAGE_LIST_LENGTH = 1_200;
+
+/**
+ * Worktree state left behind by candidate-controlled commands. Only bounded
+ * `git status --porcelain` lines (status code + path) are carried, never file
+ * contents. A changed HEAD is not hygiene: it is an integrity failure and is
+ * thrown, never returned.
+ */
+export type FactoryCandidateHygiene =
+  | { status: "CLEAN" }
+  | { status: "DIRTY"; entries: string[]; totalEntries: number; truncated: boolean };
+
+function porcelainEntries(stdout: string) {
+  const tokens = stdout.split("\0");
+  const entries: string[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (!token) continue;
+    entries.push(token);
+    // `-z` renames/copies carry their source path as the next NUL-separated token.
+    if (/[RC]/.test(token.slice(0, 2))) index += 1;
+  }
+  return entries;
+}
+
+function boundedStatusEntry(value: string) {
+  const sanitized = value.replace(/[\u0000-\u001f\u007f]/g, "?");
+  return sanitized.length > CANDIDATE_HYGIENE_ENTRY_LENGTH
+    ? `${sanitized.slice(0, CANDIDATE_HYGIENE_ENTRY_LENGTH - 3)}...`
+    : sanitized;
+}
+
+export async function inspectFactoryCandidateHygiene(worktree: string, expectedHead: string): Promise<FactoryCandidateHygiene> {
   const [head, status] = await Promise.all([
     runGit(worktree, ["rev-parse", "HEAD"]),
     factoryCandidateStatus(worktree),
   ]);
   if (head.stdout.trim() !== expectedHead) throw new Error("Verification changed the candidate commit. Pull-request creation was blocked.");
-  if (status.stdout.length > 0) throw new Error("Verification left repository changes behind. Evidence must be produced from the exact clean candidate commit.");
+  const entries = porcelainEntries(status.stdout);
+  if (entries.length === 0) return { status: "CLEAN" };
+  return {
+    status: "DIRTY",
+    entries: entries.slice(0, CANDIDATE_HYGIENE_ENTRY_LIMIT).map(boundedStatusEntry),
+    totalEntries: entries.length,
+    truncated: entries.length > CANDIDATE_HYGIENE_ENTRY_LIMIT,
+  };
+}
+
+export function describeFactoryCandidateHygiene(hygiene: Extract<FactoryCandidateHygiene, { status: "DIRTY" }>) {
+  const listed: string[] = [];
+  let length = 0;
+  for (const entry of hygiene.entries) {
+    if (length + entry.length + 2 > CANDIDATE_HYGIENE_MESSAGE_LIST_LENGTH) break;
+    listed.push(entry);
+    length += entry.length + 2;
+  }
+  const remaining = hygiene.totalEntries - listed.length;
+  return `${hygiene.totalEntries} ${hygiene.totalEntries === 1 ? "path" : "paths"}: ${listed.join(", ")}${remaining > 0 ? `, and ${remaining} more` : ""}`;
+}
+
+export async function assertFactoryCandidateUnchanged(worktree: string, expectedHead: string) {
+  const hygiene = await inspectFactoryCandidateHygiene(worktree, expectedHead);
+  if (hygiene.status === "DIRTY") {
+    throw new Error(`Verification left repository changes behind (${describeFactoryCandidateHygiene(hygiene)}). Evidence must be produced from the exact clean candidate commit.`);
+  }
 }
 
 export async function commitFactoryChanges(input: {

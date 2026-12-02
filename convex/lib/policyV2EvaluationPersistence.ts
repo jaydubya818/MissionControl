@@ -7,9 +7,11 @@ export async function persistPolicyV2Evaluation(ctx: any, input: {
   evidenceEnvelopeIds: any[]; evidenceInputs: any[]; independence: any; isolation?: any;
   verificationRun: any; run: any; sourceAttempt: any; now: number; ownerId: string;
   receiptMetadata: any; criterionMetadata: any;
+  /** Verifier-observed candidate defects (candidateHygieneDefects); empty/absent leaves the decision digest unchanged. */
+  candidateDefects?: string[];
 }) {
   const { workOrder, plan, packet, evidenceIdsByCheck, evidenceEnvelopeIds, evidenceInputs,
-    independence, isolation, verificationRun, run, sourceAttempt, now, ownerId, receiptMetadata, criterionMetadata } = input;
+    independence, isolation, verificationRun, run, sourceAttempt, now, ownerId, receiptMetadata, criterionMetadata, candidateDefects } = input;
     const normalizedResults = normalizePolicyV2VerificationResults({
       workOrder,
       plan,
@@ -23,6 +25,7 @@ export async function persistPolicyV2Evaluation(ctx: any, input: {
       independence: independence as any,
       requireHumanReview: workOrder.verificationContract.requireHumanReview,
       evaluatedAt: now,
+      candidateDefects,
     });
     await ctx.db.patch(verificationRun._id, {
       status: "COMPLETED",
