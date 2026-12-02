@@ -808,7 +808,9 @@ export const claimInternal = serviceInternalMutation(["attempts.claim", "verific
         || workOrderTaskAuthorityIssue({ scope: task.metadata?.authorityScope, workOrder })) {
         throw new Error("Offline claim requires its exact governed ready or running Task.");
       }
-      const taskAttempts = await ctx.db.query("workflowRuns")
+      // Enforcement input, reduced to a boolean: the service's Mission view hides
+      // every other Attempt, so read Task exclusivity through the authoritative database.
+      const taskAttempts = await missionAuthorityDatabase(ctx).query("workflowRuns")
         .withIndex("by_parent_task", (q: any) => q.eq("parentTaskId", task._id)).collect();
       if (taskAttempts.some((attempt: any) => attempt._id !== run._id
         && ["PENDING", "RUNNING", "PAUSED", "WAITING_APPROVAL"].includes(attempt.status))) {
