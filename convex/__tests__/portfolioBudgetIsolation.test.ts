@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { reservationFixture } from "./helpers/inference.fixture";
 

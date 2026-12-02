@@ -1,6 +1,7 @@
 /**
  * Indexed in-memory database for invoking real registered Convex handlers.
- * Index names are ignored; equality predicates, `.filter(q.eq(q.field()))`,
+ * Index names are ignored; equality predicates, `.filter()` with
+ * field/eq/neq/and/or/not expressions,
  * ordering by insertion, `.first/.unique/.collect/.take`, insert and patch are
  * supported. It exercises authorization and scope logic, not Convex's
  * transaction scheduler or index selection.
@@ -9,6 +10,18 @@ export type Row = Record<string, any> & { _id: string };
 type Handler = { _handler: (ctx: any, args: any) => Promise<any> };
 
 export const handler = (registered: unknown) => (registered as Handler)._handler;
+
+/** Convex filter expressions: field reads and eq/neq/and/or/not over rows. */
+type Expression = (row: Row) => unknown;
+const operand = (value: any): Expression => (typeof value === "function" ? value : () => value);
+export const filterBuilder = {
+  field: (field: string): Expression => (row) => row[field],
+  eq: (left: any, right: any): Expression => (row) => operand(left)(row) === operand(right)(row),
+  neq: (left: any, right: any): Expression => (row) => operand(left)(row) !== operand(right)(row),
+  and: (...terms: any[]): Expression => (row) => terms.every((term) => operand(term)(row)),
+  or: (...terms: any[]): Expression => (row) => terms.some((term) => operand(term)(row)),
+  not: (term: any): Expression => (row) => !operand(term)(row),
+};
 
 export function memoryDb(seed: Record<string, Row[]>) {
   const tables = new Map<string, Row[]>(
@@ -52,12 +65,9 @@ export function memoryDb(seed: Record<string, Row[]>) {
           apply?.(index);
           return builder;
         },
-        filter: (apply: (q: any) => (row: Row) => boolean) => {
-          const value = (operand: any, row: Row) => (operand?.field ? row[operand.field] : operand);
-          predicates.push(apply({
-            field: (field: string) => ({ field }),
-            eq: (left: any, right: any) => (row: Row) => value(left, row) === value(right, row),
-          }));
+        filter: (apply: (q: typeof filterBuilder) => Expression) => {
+          const expression = apply(filterBuilder);
+          predicates.push((row) => Boolean(expression(row)));
           return builder;
         },
         order: (direction: string) => {

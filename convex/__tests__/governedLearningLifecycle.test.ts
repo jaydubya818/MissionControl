@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { getFunctionName } from "convex/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import scenarioEvidence from "../../docs/testing/evidence/system-factory-e2e-v2/scenario-evidence.json";

@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { createHash, createHmac } from "node:crypto";
 import { getFunctionName } from "convex/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -10,6 +11,7 @@ import {
   factoryLeaseHasExecutionEvidence,
 } from "../lib/factoryAttempt";
 import { canonicalServiceCommand } from "../lib/serviceCommandAuth";
+import { filterBuilder } from "./helpers/memoryDb.fixture";
 
 /**
  * Workstream D recovery hard cases. Real Convex handlers run against an
@@ -53,15 +55,20 @@ function memoryDb(seed: Record<string, Row[]>) {
       writes.push({ kind: "patch", id });
     },
     query: (table: string) => {
-      const predicates: Array<[string, unknown]> = [];
+      const predicates: Array<(row: Row) => boolean> = [];
       let descending = false;
       const selected = () => {
-        const matching = rows(table).filter((row) => predicates.every(([key, value]) => row[key] === value));
+        const matching = rows(table).filter((row) => predicates.every((predicate) => predicate(row)));
         return descending ? [...matching].reverse() : matching;
       };
-      const index = { eq: (key: string, value: unknown) => { predicates.push([key, value]); return index; } };
+      const index = { eq: (key: string, value: unknown) => { predicates.push((row) => row[key] === value); return index; } };
       const query: any = {
         withIndex: (_name: string, filter?: (q: typeof index) => unknown) => { filter?.(index); return query; },
+        filter: (apply: (q: typeof filterBuilder) => (row: Row) => unknown) => {
+          const expression = apply(filterBuilder);
+          predicates.push((row) => Boolean(expression(row)));
+          return query;
+        },
         order: (direction: string) => { descending = direction === "desc"; return query; },
         first: async () => selected()[0] ?? null,
         unique: async () => selected()[0] ?? null,
@@ -151,29 +158,38 @@ afterEach(() => {
   else process.env.MISSION_CONTROL_SERVICE_COMMAND_SECRET = previousEnvironment.secret;
 });
 
+// Hosted line (02c9f26): replay detection refuses the command without writing to
+// the original receipt (claim no longer patches attemptCount/replayDetectedAt;
+// the receipt may belong to another Mission authority). The replay assertions
+// therefore pin "no write at all" instead of the base line's replay counter.
 describe("service command replay and expiry", () => {
   it("applies a signed command once and denies a byte-identical replay without a second side effect", async () => {
-    const { db, rows } = attemptFixture();
+    const { db, rows, writes } = attemptFixture();
     let sideEffects = 0;
     const ctx = actionContext(db, async () => { sideEffects += 1; return { renewed: true }; });
     const command = signedCommand(renewPayload);
     await expect(invoke(renewFactoryAttempt, ctx, command)).resolves.toEqual({ renewed: true });
+    const writesBeforeReplay = writes.length;
     await expect(invoke(renewFactoryAttempt, ctx, command)).rejects.toThrow("command-replay-detected");
     expect(sideEffects).toBe(1);
+    expect(writes).toHaveLength(writesBeforeReplay);
     const [receipt] = rows("serviceCommandReceipts");
-    expect(receipt).toMatchObject({ commandId: "command-1", status: "SUCCEEDED", attemptCount: 2 });
-    expect(receipt.replayDetectedAt).toEqual(expect.any(Number));
+    expect(rows("serviceCommandReceipts")).toHaveLength(1);
+    expect(receipt).toMatchObject({ commandId: "command-1", status: "SUCCEEDED", attemptCount: 1 });
+    expect(receipt.replayDetectedAt).toBeUndefined();
   });
 
   it("never re-executes a command id whose first execution failed", async () => {
-    const { db, rows } = attemptFixture();
+    const { db, rows, writes } = attemptFixture();
     let sideEffects = 0;
     const ctx = actionContext(db, async () => { sideEffects += 1; throw new Error("transient inner failure"); });
     const command = signedCommand(renewPayload);
     await expect(invoke(renewFactoryAttempt, ctx, command)).rejects.toThrow("transient inner failure");
+    const writesBeforeReplay = writes.length;
     await expect(invoke(renewFactoryAttempt, ctx, command)).rejects.toThrow("command-replay-detected");
     expect(sideEffects).toBe(1);
-    expect(rows("serviceCommandReceipts")).toEqual([expect.objectContaining({ status: "FAILED", attemptCount: 2 })]);
+    expect(writes).toHaveLength(writesBeforeReplay);
+    expect(rows("serviceCommandReceipts")).toEqual([expect.objectContaining({ status: "FAILED", attemptCount: 1, reason: "transient inner failure" })]);
   });
 
   it("denies an expired envelope before scope resolution or any side effect", async () => {
@@ -200,17 +216,19 @@ describe("service command replay and expiry", () => {
   });
 
   it("keeps the side effect single when the action is lost after it committed", async () => {
-    const { db, rows } = attemptFixture();
+    const { db, rows, writes } = attemptFixture();
     let sideEffects = 0;
     const lost = actionContext(db, async () => { sideEffects += 1; return { renewed: true }; }, { completionFails: true });
     const command = signedCommand(renewPayload);
     await expect(invoke(renewFactoryAttempt, lost, command)).rejects.toThrow("Controlled loss");
     const recovered = actionContext(db, async () => { sideEffects += 1; return { renewed: true }; });
+    const writesBeforeReplay = writes.length;
     await expect(invoke(renewFactoryAttempt, recovered, command)).rejects.toThrow("command-replay-detected");
     expect(sideEffects).toBe(1);
+    expect(writes).toHaveLength(writesBeforeReplay);
     // Lead (not a safety defect): the receipt stays RECEIVED with no reconciler,
     // so the worker cannot learn the committed outcome from the same command id.
-    expect(rows("serviceCommandReceipts")).toEqual([expect.objectContaining({ status: "RECEIVED", attemptCount: 2 })]);
+    expect(rows("serviceCommandReceipts")).toEqual([expect.objectContaining({ status: "RECEIVED", attemptCount: 1 })]);
   });
 });
 

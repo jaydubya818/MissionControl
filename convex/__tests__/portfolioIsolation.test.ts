@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { createHash, createHmac } from "node:crypto";
 import { getFunctionName } from "convex/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";

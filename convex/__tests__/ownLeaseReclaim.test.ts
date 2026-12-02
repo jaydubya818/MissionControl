@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CODEX_V1_HARNESS_MANIFEST, CODEX_V1_RUNTIME_ARTIFACT, harnessCapabilityManifestDigest, harnessRuntimeArtifactDigest } from "@mission-control/workflow-engine";
 import { claimInternal } from "../factory/attempts";

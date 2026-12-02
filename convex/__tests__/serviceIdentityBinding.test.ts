@@ -1,3 +1,4 @@
+import "./support/domainFunctions.fixture";
 import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { getFunctionName } from "convex/server";
@@ -24,7 +25,8 @@ const REPO_B = "repo-b";
 const REACHED = "SCOPE_RESOLUTION_REACHED";
 
 const source = readFileSync(new URL("../serviceCommands.ts", import.meta.url), "utf8");
-const families = [...source.matchAll(/export const (\w+) = action\(\{[\s\S]*?authorize\(\s*ctx,\s*args\.envelope,\s*args\.payloadJson,\s*"([^"]+)"/g)]
+// Hosted line: Attempt commands use serviceAttemptAction; every other worker command uses action.
+const families = [...source.matchAll(/export const (\w+) = (?:action|serviceAttemptAction)\(\{[\s\S]*?authorize\(\s*ctx,\s*args\.envelope,\s*args\.payloadJson,\s*"([^"]+)"/g)]
   .map(([, name, capability]) => ({ name, capability, operation: (commands as Record<string, unknown>)[name] }));
 
 const binding = (bindings: Record<string, unknown>) => JSON.stringify({ schema: SERVICE_IDENTITY_BINDINGS_SCHEMA, bindings });
@@ -75,7 +77,7 @@ afterEach(() => vi.unstubAllEnvs());
 
 describe("service identity binding covers every service command", () => {
   it("finds every public service command and its capability", () => {
-    const declared = [...source.matchAll(/export const (\w+) = action\(/g)].map(([, name]) => name);
+    const declared = [...source.matchAll(/export const (\w+) = (?:action|serviceAttemptAction)\(/g)].map(([, name]) => name);
     expect(families.map((family) => family.name)).toEqual(declared);
     expect(families.length).toBeGreaterThanOrEqual(35);
     expect(families.every((family) => typeof family.operation === "function" || typeof family.operation === "object")).toBe(true);
@@ -198,9 +200,12 @@ describe("replay receipts with a bound identity", () => {
     await expect(handler(commands.claimFactoryAttempt)(ctx, refused)).rejects.toThrow("service-project-not-bound");
     await expect(handler(commands.claimFactoryAttempt)(ctx, refused)).rejects.toThrow("service-project-not-bound");
 
-    expect(rows("serviceCommandReceipts").map((row) => [row.commandId, row.status, row.attemptCount, row.reason])).toEqual([
-      ["cmd-accepted", "SUCCEEDED", 2, undefined],
-      ["cmd-refused", "DENIED", 2, "service-project-not-bound"],
+    // Hosted line (02c9f26): a replay or repeated refusal is detected without
+    // writing to the existing receipt, so each command keeps exactly one
+    // unmodified receipt (no replay counter).
+    expect(rows("serviceCommandReceipts").map((row) => [row.commandId, row.status, row.attemptCount, row.reason, row.replayDetectedAt])).toEqual([
+      ["cmd-accepted", "SUCCEEDED", 1, undefined, undefined],
+      ["cmd-refused", "DENIED", 1, "service-project-not-bound", undefined],
     ]);
   });
 });
