@@ -154,7 +154,7 @@ describe("governed read-only MCP broker", () => {
     expect(context7ToolVersion()).toEqual(controlPlaneContext7ToolVersion());
   });
 
-  it("reports the pinned and installed SDK identity and rejects coherent grants for the old SDK before transport", async () => {
+  it.each(["1.26.0", "1.31.0"])("reports the installed SDK and rejects coherent %s grants before transport", async (oldVersion) => {
     const pinned = JSON.parse(await readFile(resolve(REPO_ROOT, "apps/orchestration-server/package.json"), "utf8"));
     const installed = JSON.parse(await readFile(resolve(REPO_ROOT, "apps/orchestration-server/node_modules/@modelcontextprotocol/sdk/package.json"), "utf8"));
     expect(context7ToolVersion().sdk.version).toBe(pinned.dependencies["@modelcontextprotocol/sdk"]);
@@ -162,7 +162,7 @@ describe("governed read-only MCP broker", () => {
     let calls = 0;
     const value = await fixture({ invoke: async () => { calls += 1; return successfulOutput; } });
     const old = structuredClone(value.authority.toolVersion.snapshot);
-    Object.assign(old.sdk, { version: "1.26.0" });
+    Object.assign(old.sdk, { version: oldVersion });
     const digest = mcpToolVersionDigest(old);
     value.authority.toolVersion.snapshot = old;
     value.authority.toolVersion.digest = digest;

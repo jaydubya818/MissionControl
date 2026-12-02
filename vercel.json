@@ -23,6 +23,7 @@
   ],
   "git": {
     "deploymentEnabled": {
+      "bugfix/owner-clerk-claim-20261129": false,
       "codex/mc-hosted-auth-20261105": false,
       "codex/mc-hosted-confirm-bridge-20261105": false,
       "main": false,

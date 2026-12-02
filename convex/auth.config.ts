@@ -7,7 +7,12 @@ const clerkIssuerDomain = "https://dear-sunbird-98.clerk.accounts.dev";
 export default {
   providers: [
     {
-      domain: clerkIssuerDomain,
+      // OIDC consumes azp without returning it in UserIdentity. Keep the signed
+      // claim available for the installed owner's exact authorized-party check.
+      type: "customJwt",
+      issuer: clerkIssuerDomain,
+      jwks: `${clerkIssuerDomain}/.well-known/jwks.json`,
+      algorithm: "RS256",
       applicationID: "convex",
     },
   ],
