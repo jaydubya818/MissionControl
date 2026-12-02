@@ -1821,6 +1821,7 @@ export function WorkOrdersView({ projectId }: { projectId: Id<"projects"> | null
                 acceptanceCriteria: criteriaFromText(payload.acceptanceCriteria, selected.workOrder.acceptanceCriteria as any),
                 changeBudget: payload.changeBudget,
                 verificationContract: payload.verificationContract,
+                positiveConstraints: payload.positiveConstraints,
                 metadata: {
                   ...(selected.workOrder.metadata ?? {}),
                   implementationPolicy: {
@@ -2377,6 +2378,7 @@ function RequestRevisionDialog({
     changeBudget: NonNullable<Doc<"workOrders">["changeBudget"]>;
     maxTotalCostUsd: number;
     verificationContract: Doc<"workOrders">["verificationContract"];
+    positiveConstraints: string[];
   }) => Promise<void>;
 }) {
   const [changeSummary, setChangeSummary] = useState("Clarify or revise WorkOrder scope");
@@ -2398,6 +2400,7 @@ function RequestRevisionDialog({
   const [allowDependencyChanges, setAllowDependencyChanges] = useState(false);
   const [authoritySurfaces, setAuthoritySurfaces] = useState<string[]>([]);
   const [authorityReason, setAuthorityReason] = useState("");
+  const [positiveConstraintsText, setPositiveConstraintsText] = useState("");
   const [verificationCommands, setVerificationCommands] = useState<Array<{
     id: string;
     name: string;
@@ -2408,6 +2411,7 @@ function RequestRevisionDialog({
   useEffect(() => {
     if (!open || !workOrder) return;
     setAllowDependencyChanges(Boolean(workOrder.changeBudget?.allowDependencyChanges));
+    setPositiveConstraintsText((workOrder.positiveConstraints ?? []).join("\n"));
     setAuthoritySurfaces(workOrder.verificationContract?.authorityPolicy?.allowedSurfaceMutations ?? []);
     setAuthorityReason(workOrder.verificationContract?.authorityPolicy?.reason ?? "");
     setDesiredOutcome(workOrder.desiredOutcome ?? "");
@@ -2517,6 +2521,7 @@ function RequestRevisionDialog({
             </div>
             <div className="space-y-1.5"><Label>Required approvals</Label><Textarea value={requiredApprovalsText} onChange={(event) => setRequiredApprovalsText(event.target.value)} rows={3} placeholder="One per line" /></div>
             <div className="space-y-1.5"><Label>Acceptance criteria</Label><Textarea value={acceptanceCriteria} onChange={(event) => setAcceptanceCriteria(event.target.value)} rows={5} placeholder="One criterion per line" /></div>
+            <div className="space-y-1.5"><Label>Frozen positive constraints</Label><Textarea value={positiveConstraintsText} onChange={(event) => setPositiveConstraintsText(event.target.value)} rows={4} placeholder="One constraint per line; carried into the executor prompt" /></div>
           </div>
           <div className="space-y-3 md:col-span-2">
             <div>
@@ -2627,6 +2632,7 @@ function RequestRevisionDialog({
             acceptanceCriteria,
             maxTotalCostUsd: parsedMaxTotalCostUsd,
             verificationContract: revisedVerificationContract,
+            positiveConstraints: nonEmptyLines(positiveConstraintsText),
             changeBudget: {
               maxFilesChanged: maxFilesChanged ? Number(maxFilesChanged) : workOrder.changeBudget?.maxFilesChanged ?? 1,
               maxLinesChanged: maxLinesChanged ? Number(maxLinesChanged) : workOrder.changeBudget?.maxLinesChanged ?? 1,
