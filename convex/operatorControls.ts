@@ -58,13 +58,13 @@ export const setMode = mutation({
     metadata: v.optional(v.any()),
   },
   handler: async (ctx, args) => {
-    if (args.projectId) {
-      await requireAuthorizedDeliveryScope(
-        ctx,
-        args.projectId,
-        COMPANY_PERMISSIONS.MANAGE_WORKSPACES,
-      );
-    }
+    // An unscoped control applies to every workspace in every tenant. It is
+    // refused whenever authorization is required (only anonymous demo allows it).
+    await requireAuthorizedDeliveryScope(
+      ctx,
+      args.projectId,
+      COMPANY_PERMISSIONS.MANAGE_WORKSPACES,
+    );
     const now = Date.now();
     const current = await getEffectiveOperatorControl(ctx.db, args.projectId);
     const executionPolicy = effectiveWorkflowExecutionPolicy({

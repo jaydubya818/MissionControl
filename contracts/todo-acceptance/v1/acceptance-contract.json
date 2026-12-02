@@ -1,0 +1,388 @@
+{
+  "schema": "mc.acceptance-contract/v1",
+  "contractId": "mc-qualification-todo/acceptance",
+  "contractVersion": "1.0.0",
+  "frozenAt": "2026-11-29",
+  "owner": "Mission Control independent verification (Workstream C)",
+  "modificationAuthority": {
+    "owner": "VERIFICATION",
+    "implementationAgentsMayModify": false,
+    "changeProcess": "A change is a new contract version under contracts/todo-acceptance/v<N>/ with a new contract-lock.json digest, reviewed outside the implementing Factory. Evidence produced under one digest never satisfies another."
+  },
+  "productObjective": "Build a complete, polished, accessible and responsive to-do application that supports creating, editing, completing, reopening, deleting and filtering tasks, accurate counts, persistent state, input validation, Unicode and long-text handling, safe rendering, keyboard navigation and explicit persistence failure handling. The application must be independently verified through actual browser interaction and delivered as a running candidate with traceable source code.",
+  "objectiveTrace": [
+    { "clause": "complete, polished", "criterionIds": ["TODO-STAB-01", "TODO-UI-01"] },
+    { "clause": "accessible", "criterionIds": ["TODO-A11Y-01", "TODO-KBD-02", "TODO-UI-01"] },
+    { "clause": "responsive", "criterionIds": ["TODO-RESP-01", "TODO-RESP-02", "TODO-RESP-03"] },
+    { "clause": "creating", "criterionIds": ["TODO-CRUD-01", "TODO-CRUD-02"] },
+    { "clause": "editing", "criterionIds": ["TODO-CRUD-03", "TODO-CRUD-04"] },
+    { "clause": "completing", "criterionIds": ["TODO-CRUD-05"] },
+    { "clause": "reopening", "criterionIds": ["TODO-CRUD-06"] },
+    { "clause": "deleting", "criterionIds": ["TODO-CRUD-07"] },
+    { "clause": "filtering tasks", "criterionIds": ["TODO-FLT-01", "TODO-FLT-02"] },
+    { "clause": "accurate counts", "criterionIds": ["TODO-CNT-01"] },
+    { "clause": "persistent state", "criterionIds": ["TODO-PER-01"] },
+    { "clause": "input validation", "criterionIds": ["TODO-VAL-01", "TODO-VAL-02", "TODO-VAL-03", "TODO-VAL-04", "TODO-VAL-05"] },
+    { "clause": "Unicode", "criterionIds": ["TODO-UNI-01", "TODO-UNI-02", "TODO-UNI-03"] },
+    { "clause": "long-text handling", "criterionIds": ["TODO-LONG-01"] },
+    { "clause": "safe rendering", "criterionIds": ["TODO-SAFE-01"] },
+    { "clause": "keyboard navigation", "criterionIds": ["TODO-KBD-01", "TODO-KBD-02", "TODO-KBD-03"] },
+    { "clause": "explicit persistence failure handling", "criterionIds": ["TODO-PER-02", "TODO-PER-03", "TODO-PER-04"] },
+    { "clause": "independently verified through actual browser interaction", "criterionIds": ["*"] },
+    { "clause": "delivered as a running candidate with traceable source code", "criterionIds": ["TODO-TRACE-01"] }
+  ],
+  "observableInterface": {
+    "principle": "Every requirement is stated in user and accessibility terms: ARIA roles, accessible names, visible text, focus and keyboard behaviour. No CSS selector, test id, framework or file layout is required. Accessible names are matched case-insensitively after trimming surrounding whitespace.",
+    "elements": [
+      { "key": "app.heading", "role": "heading", "level": 1, "accessibleName": "matches /to-?do/i", "requirement": "Exactly one level-1 heading naming the application." },
+      { "key": "newTask.input", "role": "textbox", "accessibleName": "New task", "requirement": "Always present and enabled. While a validation error is shown it exposes aria-invalid=\"true\"." },
+      { "key": "newTask.submit", "role": "button", "accessibleName": "Add task", "requirement": "Submits the New task textbox. Pressing Enter in the textbox does the same." },
+      { "key": "task.list", "role": "list", "accessibleName": "Tasks", "requirement": "Always present (may be empty). Each visible task is one listitem inside it, in creation order (oldest first)." },
+      { "key": "task.toggle", "role": "checkbox", "scope": "inside the task listitem", "accessibleName": "contains the task title", "requirement": "Checked means completed. Exactly one checkbox per task." },
+      { "key": "task.edit", "role": "button", "scope": "inside the task listitem", "accessibleName": "starts with \"Edit\"", "requirement": "Enters edit mode for that task." },
+      { "key": "task.editInput", "role": "textbox", "scope": "inside the task listitem while editing", "accessibleName": "starts with \"Edit\"", "requirement": "Pre-filled with the exact stored title and focused on entry. Enter commits, Escape cancels. After commit or cancel, focus stays inside that task's listitem." },
+      { "key": "task.delete", "role": "button", "scope": "inside the task listitem", "accessibleName": "starts with \"Delete\"", "requirement": "Deletes that task immediately, without a native dialog. Afterwards focus is not lost to the document body." },
+      { "key": "filter.all", "role": "one of button | radio | tab | link", "accessibleName": "All", "requirement": "Shows every task. Selected by default." },
+      { "key": "filter.active", "role": "one of button | radio | tab | link", "accessibleName": "Active", "requirement": "Shows only tasks that are not completed." },
+      { "key": "filter.completed", "role": "one of button | radio | tab | link", "accessibleName": "Completed", "requirement": "Shows only completed tasks." },
+      { "key": "filter.selectedState", "requirement": "Exactly one filter control exposes its selected state through aria-pressed=\"true\", aria-checked=\"true\" (or a checked native radio), aria-selected=\"true\" or aria-current (not \"false\")." },
+      { "key": "counts", "role": "status", "accessibleName": "Task counts", "requirement": "Visible text contains \"<n> active\", \"<n> completed\" and \"<n> total\" (ASCII digits, case-insensitive), always describing all tasks regardless of the selected filter." },
+      { "key": "errors", "role": "alert", "requirement": "Validation errors and persistence failures are shown as a visible element with role alert and non-empty text. A persistence failure message mentions that changes could not be saved (matches /sav|stor|persist/i)." }
+    ],
+    "behaviouralRules": [
+      "Titles are trimmed of leading and trailing whitespace before saving; interior characters are stored exactly (no Unicode normalization, no HTML interpretation).",
+      "Empty or whitespace-only titles are rejected on create and on edit; the original task is unchanged.",
+      "Maximum title length is 500 characters (Unicode code points, after trimming). A 500-character title is stored intact. A longer title is never stored: the app either prevents entry beyond 500 characters or rejects submission with an alert. Silent truncation of a submitted longer value is not allowed.",
+      "State is persisted client-side in the browser (Web Storage or IndexedDB) for the candidate's origin and survives reload and a new tab in the same browser profile.",
+      "Every persistence write failure (storage unavailable, quota exceeded, write throws) is caught and surfaced through an alert; the application never crashes with an uncaught error.",
+      "Native dialogs (alert, confirm, prompt) are never used.",
+      "Task titles are rendered as text: markup in a title is displayed literally and never executed or turned into elements.",
+      "All functionality is operable with the keyboard alone and every focusable control shows a visible focus indicator."
+    ]
+  },
+  "parameters": {
+    "maxTitleLength": 500,
+    "defaultViewport": { "width": 1280, "height": 800 },
+    "viewports": [
+      { "name": "mobile", "width": 320, "height": 640 },
+      { "name": "tablet", "width": 768, "height": 1024 },
+      { "name": "desktop", "width": 1280, "height": 800 }
+    ],
+    "axe": {
+      "tags": ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"],
+      "failingImpacts": ["serious", "critical"]
+    },
+    "persistenceFailureModes": [
+      { "mode": "write-throws", "injection": "Storage.prototype.setItem/removeItem/clear and IDBObjectStore.prototype.put/add/delete/clear throw Error; same-origin non-GET network requests are aborted." },
+      { "mode": "quota-exceeded", "injection": "Same write surfaces throw DOMException named QuotaExceededError." },
+      { "mode": "storage-unavailable", "injection": "window.localStorage, window.sessionStorage and window.indexedDB getters throw DOMException named SecurityError." }
+    ],
+    "timeouts": { "navigationMs": 15000, "assertionMs": 3000, "criterionMs": 90000 }
+  },
+  "criteria": [
+    {
+      "id": "TODO-UI-01", "title": "Required interface is exposed through roles and accessible names", "category": "ACCESSIBILITY",
+      "given": "a fresh browser profile", "when": "the candidate URL loads", "then": "every observable interface element is present",
+      "assertions": [
+        { "id": "a1", "text": "Exactly one level-1 heading whose accessible name matches /to-?do/i." },
+        { "id": "a2", "text": "Textbox \"New task\" and button \"Add task\" are visible and enabled." },
+        { "id": "a3", "text": "List \"Tasks\" is present with zero listitems." },
+        { "id": "a4", "text": "Filters \"All\", \"Active\", \"Completed\" are visible; exactly one is selected and it is \"All\"." },
+        { "id": "a5", "text": "Status \"Task counts\" reads 0 active, 0 completed, 0 total." }
+      ]
+    },
+    {
+      "id": "TODO-CRUD-01", "title": "Create a task with the Add task button", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "the user types a title and activates Add task", "then": "one active task with that title appears and the input is cleared",
+      "assertions": [
+        { "id": "a1", "text": "Exactly one listitem containing the title appears." },
+        { "id": "a2", "text": "Its checkbox is not checked." },
+        { "id": "a3", "text": "The New task textbox is empty afterwards." }
+      ]
+    },
+    {
+      "id": "TODO-CRUD-02", "title": "Create tasks with the Enter key in creation order", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "the user submits three titles with Enter", "then": "three tasks appear oldest first and focus stays in the input",
+      "assertions": [
+        { "id": "a1", "text": "Three listitems exist in submission order." },
+        { "id": "a2", "text": "The New task textbox keeps focus after each submission." }
+      ]
+    },
+    {
+      "id": "TODO-CRUD-03", "title": "Edit a task title and commit with Enter", "category": "FUNCTIONAL",
+      "given": "one task", "when": "the user activates Edit, replaces the text and presses Enter", "then": "the new title replaces the old one and persists",
+      "assertions": [
+        { "id": "a1", "text": "Edit textbox appears inside the listitem, is focused and holds the exact current title." },
+        { "id": "a2", "text": "After Enter the listitem shows the new title and not the old one; the edit textbox is gone." },
+        { "id": "a3", "text": "After reload the new title is shown." }
+      ]
+    },
+    {
+      "id": "TODO-CRUD-04", "title": "Cancel an edit with Escape", "category": "FUNCTIONAL",
+      "given": "one task in edit mode with changed text", "when": "the user presses Escape", "then": "the original title is kept",
+      "assertions": [
+        { "id": "a1", "text": "The edit textbox closes." },
+        { "id": "a2", "text": "The original title is shown, the changed text is not, also after reload." }
+      ]
+    },
+    {
+      "id": "TODO-CRUD-05", "title": "Complete a task", "category": "FUNCTIONAL",
+      "given": "one active task", "when": "the user checks its checkbox", "then": "the task is completed and stays completed after reload",
+      "assertions": [
+        { "id": "a1", "text": "The checkbox is checked." },
+        { "id": "a2", "text": "After reload the checkbox is still checked." }
+      ]
+    },
+    {
+      "id": "TODO-CRUD-06", "title": "Reopen a completed task", "category": "FUNCTIONAL",
+      "given": "one completed task", "when": "the user unchecks its checkbox", "then": "the task is active again and stays active after reload",
+      "assertions": [
+        { "id": "a1", "text": "The checkbox is not checked." },
+        { "id": "a2", "text": "After reload the checkbox is still not checked." }
+      ]
+    },
+    {
+      "id": "TODO-CRUD-07", "title": "Delete a task", "category": "FUNCTIONAL",
+      "given": "three tasks", "when": "the user activates Delete on the middle task", "then": "only that task is removed, without a native dialog, also after reload",
+      "assertions": [
+        { "id": "a1", "text": "The deleted title is gone and the other two remain in order." },
+        { "id": "a2", "text": "No native dialog was opened." },
+        { "id": "a3", "text": "After reload the deleted task is still gone." }
+      ]
+    },
+    {
+      "id": "TODO-FLT-01", "title": "All, Active and Completed filters show the right tasks", "category": "FUNCTIONAL",
+      "given": "tasks A (active), B (completed), C (active)", "when": "the user selects each filter", "then": "only matching tasks are listed and the selected filter is exposed",
+      "assertions": [
+        { "id": "a1", "text": "All lists A, B, C and only All is selected." },
+        { "id": "a2", "text": "Active lists A, C and only Active is selected." },
+        { "id": "a3", "text": "Completed lists B and only Completed is selected." }
+      ]
+    },
+    {
+      "id": "TODO-FLT-02", "title": "Filtered views update after state changes", "category": "FUNCTIONAL",
+      "given": "tasks A (active) and B (completed)", "when": "a task's state changes inside a filtered view", "then": "the view drops tasks that no longer match",
+      "assertions": [
+        { "id": "a1", "text": "In Active, completing A removes it from the list." },
+        { "id": "a2", "text": "In Completed, reopening B removes it from the list." }
+      ]
+    },
+    {
+      "id": "TODO-CNT-01", "title": "Counts are accurate after every mutation", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "tasks are added, completed, reopened, edited, deleted, filtered and the page reloaded", "then": "the Task counts status always matches the true state",
+      "assertions": [
+        { "id": "a1", "text": "Initially 0 active, 0 completed, 0 total." },
+        { "id": "a2", "text": "After each of three adds: n active, 0 completed, n total." },
+        { "id": "a3", "text": "After completing and reopening tasks the counts match." },
+        { "id": "a4", "text": "Editing a title does not change counts." },
+        { "id": "a5", "text": "Deleting a completed and an active task updates counts." },
+        { "id": "a6", "text": "Changing filters does not change counts." },
+        { "id": "a7", "text": "Counts are unchanged by reload." }
+      ]
+    },
+    {
+      "id": "TODO-PER-01", "title": "State persists across reload and new tab", "category": "RELIABILITY",
+      "given": "three tasks with the second completed", "when": "the page reloads and a new tab opens the same URL", "then": "titles, order and completion state are identical",
+      "assertions": [
+        { "id": "a1", "text": "After reload: same titles in the same order." },
+        { "id": "a2", "text": "After reload: only the second task is checked; counts 2 active, 1 completed, 3 total." },
+        { "id": "a3", "text": "A new tab in the same profile shows the same tasks and states." }
+      ]
+    },
+    {
+      "id": "TODO-PER-02", "title": "Explicit handling when a storage write throws", "category": "RELIABILITY",
+      "given": "write-throws injection", "when": "the user adds a task", "then": "an alert explains the change could not be saved and the app keeps working",
+      "assertions": [
+        { "id": "a1", "text": "A visible alert whose text matches /sav|stor|persist/i appears." },
+        { "id": "a2", "text": "No uncaught page error occurs." },
+        { "id": "a3", "text": "The application remains usable: heading present and New task textbox enabled." }
+      ]
+    },
+    {
+      "id": "TODO-PER-03", "title": "Explicit handling when storage quota is exceeded", "category": "RELIABILITY",
+      "given": "quota-exceeded injection", "when": "the user adds a task", "then": "an alert explains the change could not be saved and the app keeps working",
+      "assertions": [
+        { "id": "a1", "text": "A visible alert whose text matches /sav|stor|persist/i appears." },
+        { "id": "a2", "text": "No uncaught page error occurs." },
+        { "id": "a3", "text": "The application remains usable: heading present and New task textbox enabled." }
+      ]
+    },
+    {
+      "id": "TODO-PER-04", "title": "Explicit handling when storage is unavailable", "category": "RELIABILITY",
+      "given": "storage-unavailable injection", "when": "the app loads and the user adds a task", "then": "the app renders and an alert explains that changes cannot be saved",
+      "assertions": [
+        { "id": "a1", "text": "The heading and New task textbox render." },
+        { "id": "a2", "text": "After adding a task a visible alert whose text matches /sav|stor|persist/i is shown." },
+        { "id": "a3", "text": "No uncaught page error occurs." }
+      ]
+    },
+    {
+      "id": "TODO-VAL-01", "title": "Empty titles are rejected", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "the user submits an empty title with the button and with Enter", "then": "no task is created and an error is announced",
+      "assertions": [
+        { "id": "a1", "text": "No listitem is created." },
+        { "id": "a2", "text": "A visible alert with non-empty text is shown." },
+        { "id": "a3", "text": "The New task textbox exposes aria-invalid=\"true\"." }
+      ]
+    },
+    {
+      "id": "TODO-VAL-02", "title": "Whitespace-only titles are rejected", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "the user submits spaces and a tab", "then": "no task is created and an error is announced",
+      "assertions": [
+        { "id": "a1", "text": "No listitem is created." },
+        { "id": "a2", "text": "A visible alert with non-empty text is shown." }
+      ]
+    },
+    {
+      "id": "TODO-VAL-03", "title": "Titles are trimmed", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "the user submits a title with surrounding spaces", "then": "the stored title has no surrounding whitespace",
+      "assertions": [
+        { "id": "a1", "text": "The edit textbox for the task holds exactly the trimmed title." }
+      ]
+    },
+    {
+      "id": "TODO-VAL-04", "title": "Maximum title length is enforced without silent truncation", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "the user submits 500- and 501-character titles", "then": "500 is stored intact and 501 is never stored",
+      "assertions": [
+        { "id": "a1", "text": "A 500-character title is stored exactly (edit textbox value)." },
+        { "id": "a2", "text": "Submitting 501 characters either shows an alert and creates no task, or entry was limited to at most 500 characters before submission." },
+        { "id": "a3", "text": "No stored title exceeds 500 characters." }
+      ]
+    },
+    {
+      "id": "TODO-VAL-05", "title": "Editing to an empty title is rejected", "category": "FUNCTIONAL",
+      "given": "one task", "when": "the user edits it to whitespace and presses Enter", "then": "an alert is shown and the original title is kept",
+      "assertions": [
+        { "id": "a1", "text": "A visible alert with non-empty text is shown." },
+        { "id": "a2", "text": "After leaving edit mode and reloading, the original title is kept." }
+      ]
+    },
+    {
+      "id": "TODO-UNI-01", "title": "Emoji and ZWJ sequences are preserved", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "the user adds a title with emoji, a ZWJ family and a flag", "then": "the exact code points are shown and stored, also after reload",
+      "assertions": [
+        { "id": "a1", "text": "The listitem text contains the exact title." },
+        { "id": "a2", "text": "After reload the edit textbox holds the exact title." }
+      ]
+    },
+    {
+      "id": "TODO-UNI-02", "title": "Right-to-left text is preserved and visible", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "the user adds Arabic and Hebrew titles", "then": "they are stored exactly and rendered visibly",
+      "assertions": [
+        { "id": "a1", "text": "After reload the edit textboxes hold the exact titles." },
+        { "id": "a2", "text": "Each listitem is visible, non-empty and within the viewport width." }
+      ]
+    },
+    {
+      "id": "TODO-UNI-03", "title": "Combining characters are not normalized", "category": "FUNCTIONAL",
+      "given": "an empty list", "when": "the user adds a title using combining marks (NFD)", "then": "the stored title has identical code points",
+      "assertions": [
+        { "id": "a1", "text": "After reload the edit textbox value has the identical code point sequence (no NFC normalization)." }
+      ]
+    },
+    {
+      "id": "TODO-LONG-01", "title": "Long text does not break the layout", "category": "FUNCTIONAL",
+      "given": "a 500-character unbroken title and a long sentence", "when": "they are shown at 320 and 1280 pixels wide", "then": "there is no horizontal scrolling and the task controls stay reachable",
+      "assertions": [
+        { "id": "a1", "text": "At 320 px: document scrollWidth does not exceed the viewport width." },
+        { "id": "a2", "text": "At 320 px: the long task's listitem, Edit and Delete controls lie within the viewport width." },
+        { "id": "a3", "text": "At 1280 px: no horizontal scrolling and controls within the viewport." }
+      ]
+    },
+    {
+      "id": "TODO-SAFE-01", "title": "Markup in titles is rendered as text and never executed", "category": "SECURITY",
+      "given": "titles containing script, event-handler, svg, iframe and plain HTML payloads", "when": "they are added, edited and reloaded", "then": "they are shown literally and nothing executes",
+      "assertions": [
+        { "id": "a1", "text": "No payload executed (sentinel global never set) and no native dialog opened, before and after reload." },
+        { "id": "a2", "text": "No element is created from the payloads inside the task list (no img[src=x], script, iframe, b, or on* handler attributes)." },
+        { "id": "a3", "text": "Each payload is shown literally: the listitem text contains it and the edit textbox holds it exactly." }
+      ]
+    },
+    {
+      "id": "TODO-KBD-01", "title": "Complete workflow with the keyboard only", "category": "ACCESSIBILITY",
+      "given": "a fresh page and no pointer use", "when": "the user tabs, types and presses keys", "then": "create, complete, edit, filter and delete all work",
+      "assertions": [
+        { "id": "a1", "text": "Tab reaches the New task textbox; typing and Enter creates the task." },
+        { "id": "a2", "text": "Tab reaches the task checkbox; Space completes it." },
+        { "id": "a3", "text": "Tab reaches Edit; Enter opens a focused edit textbox; typing and Enter saves the new title." },
+        { "id": "a4", "text": "The Active filter can be reached and selected with the keyboard (Tab, arrow keys, Enter or Space)." },
+        { "id": "a5", "text": "Tab reaches Delete; Enter deletes the task." }
+      ]
+    },
+    {
+      "id": "TODO-KBD-02", "title": "Every focus stop has a visible focus indicator", "category": "ACCESSIBILITY",
+      "given": "two tasks, one completed", "when": "the user tabs through the whole page", "then": "each focused control is visibly distinguished",
+      "assertions": [
+        { "id": "a1", "text": "The tab sequence includes the New task textbox, Add task, a filter, and each task's checkbox, Edit and Delete." },
+        { "id": "a2", "text": "Each focus stop's computed outline, box-shadow, border or background differs from its unfocused state." },
+        { "id": "a3", "text": "Each focus stop is rendered (non-zero size) inside the document." }
+      ]
+    },
+    {
+      "id": "TODO-KBD-03", "title": "Focus is managed through edit and delete", "category": "ACCESSIBILITY",
+      "given": "two tasks", "when": "the user cancels an edit, commits an edit and deletes a task by keyboard", "then": "focus never falls back to the document body",
+      "assertions": [
+        { "id": "a1", "text": "After Escape in edit mode, focus is inside that task's listitem." },
+        { "id": "a2", "text": "After Enter commits an edit, focus is inside that task's listitem." },
+        { "id": "a3", "text": "After deleting a task, focus is on a visible element other than the body." }
+      ]
+    },
+    {
+      "id": "TODO-A11Y-01", "title": "axe-core WCAG 2.1 AA has zero serious or critical violations", "category": "ACCESSIBILITY",
+      "given": "the application in several states", "when": "axe-core runs with WCAG 2.0/2.1 A and AA rules", "then": "no serious or critical violation is reported",
+      "assertions": [
+        { "id": "a1", "text": "Empty state." },
+        { "id": "a2", "text": "Three tasks, one completed, All filter." },
+        { "id": "a3", "text": "Completed filter selected." },
+        { "id": "a4", "text": "A task in edit mode." },
+        { "id": "a5", "text": "Validation alert shown." },
+        { "id": "a6", "text": "320 px viewport with tasks." }
+      ]
+    },
+    {
+      "id": "TODO-RESP-01", "title": "Responsive at 320 px", "category": "FUNCTIONAL",
+      "given": "three tasks at 320x640", "when": "the page renders", "then": "no horizontal scroll and all controls are within the viewport",
+      "assertions": [
+        { "id": "a1", "text": "Document scrollWidth does not exceed the viewport width." },
+        { "id": "a2", "text": "New task, Add task, the three filters and Task counts are visible within the viewport width." },
+        { "id": "a3", "text": "Each task's Edit and Delete controls are visible within the viewport width." }
+      ]
+    },
+    {
+      "id": "TODO-RESP-02", "title": "Responsive at 768 px", "category": "FUNCTIONAL",
+      "given": "three tasks at 768x1024", "when": "the page renders", "then": "no horizontal scroll and all controls are within the viewport",
+      "assertions": [
+        { "id": "a1", "text": "Document scrollWidth does not exceed the viewport width." },
+        { "id": "a2", "text": "New task, Add task, the three filters and Task counts are visible within the viewport width." },
+        { "id": "a3", "text": "Each task's Edit and Delete controls are visible within the viewport width." }
+      ]
+    },
+    {
+      "id": "TODO-RESP-03", "title": "Responsive at 1280 px", "category": "FUNCTIONAL",
+      "given": "three tasks at 1280x800", "when": "the page renders", "then": "no horizontal scroll and all controls are within the viewport",
+      "assertions": [
+        { "id": "a1", "text": "Document scrollWidth does not exceed the viewport width." },
+        { "id": "a2", "text": "New task, Add task, the three filters and Task counts are visible within the viewport width." },
+        { "id": "a3", "text": "Each task's Edit and Delete controls are visible within the viewport width." }
+      ]
+    },
+    {
+      "id": "TODO-STAB-01", "title": "No uncaught errors, console errors or native dialogs in normal use", "category": "RELIABILITY",
+      "given": "a fresh profile", "when": "the user creates, completes, edits, filters, deletes and reloads", "then": "the browser reports no errors and no dialogs",
+      "assertions": [
+        { "id": "a1", "text": "No uncaught page error." },
+        { "id": "a2", "text": "No console message of type error." },
+        { "id": "a3", "text": "No native dialog." }
+      ]
+    },
+    {
+      "id": "TODO-TRACE-01", "title": "Running candidate is reachable and bound to traceable source", "category": "OPERABILITY",
+      "given": "the bound repository, commit and artifact digest", "when": "the verifier opens the candidate URL", "then": "the candidate responds and the evidence is bound to its identity",
+      "assertions": [
+        { "id": "a1", "text": "The candidate URL returns HTTP 2xx with an HTML document." },
+        { "id": "a2", "text": "Repository (owner/name), commit (40 or 64 hex) and artifact digest (sha256:<64 hex>) are well formed and recorded in the evidence subject." },
+        { "id": "a3", "text": "The SHA-256 of the served root document is recorded as an observation." }
+      ]
+    }
+  ]
+}

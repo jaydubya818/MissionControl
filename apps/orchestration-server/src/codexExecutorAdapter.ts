@@ -14,6 +14,7 @@ import type {
   HarnessExecutionContext,
   HarnessExecutorAdapter,
   HarnessNormalizedResult,
+  HarnessRuntimeArtifactIdentity,
 } from "@mission-control/workflow-engine";
 import {
   GENERIC_HARNESS_CONTRACT_VERSION,
@@ -64,7 +65,7 @@ type ProcessRunner = (args: {
   onExit?: (pid: number, exitCode?: number) => Promise<void> | void;
 }) => Promise<ProcessCompletion>;
 
-type ExecutableDigestResolver = (executable: string) => Promise<string | null>;
+type ExecutableDigestResolver = (executable: string, target: CodexHostTarget) => Promise<string | null>;
 
 interface CodexPreparedExecution {
   request: ExecutorRequest;
@@ -99,9 +100,70 @@ export const CODEX_WORKSPACE_PERMISSION_CONFIG = [
   `permissions.${CODEX_WORKSPACE_PERMISSION_PROFILE}.filesystem={":minimal"="read",glob_scan_max_depth=8,":workspace_roots"={"."="read",".env"="deny",".env.*"="deny","**/.env"="deny","**/.env.*"="deny"}}`,
   `permissions.${CODEX_WORKSPACE_PERMISSION_PROFILE}.network.enabled=false`,
 ] as const;
-const CODEX_PINNED_NATIVE_DIGESTS: Record<string, string> = {
-  "darwin-arm64": "ae1d3ffe6d48aec6a4dc3f50e7eb8e0d11962485a6a9406c5a7012139383da02",
-};
+const CODEX_EVALUATED_CLI_VERSION = "0.146.0";
+export interface CodexHostTarget { platform: string; arch: string }
+const CURRENT_HOST: CodexHostTarget = { platform: process.platform, arch: process.arch };
+/** Native executables evaluated for a persistent-worker host, keyed by Codex
+ * CLI version and then by exact `${platform}-${arch}`. A host is admitted only
+ * by its own entry: an evaluation on one platform is never reused for another.
+ * Add an entry only from a digest computed on a provenance-verified artifact and
+ * a containment-probe pass on that platform. */
+export const CODEX_PINNED_NATIVE_DIGESTS: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
+  "0.146.0": Object.freeze({ "darwin-arm64": "ae1d3ffe6d48aec6a4dc3f50e7eb8e0d11962485a6a9406c5a7012139383da02" }),
+});
+/** Platform package and vendor path that the @openai/codex npm wrapper launches. */
+const CODEX_NATIVE_PACKAGES: Readonly<Record<string, readonly [string, string]>> = Object.freeze({
+  "darwin-arm64": ["codex-darwin-arm64", "aarch64-apple-darwin"],
+  "linux-x64": ["codex-linux-x64", "x86_64-unknown-linux-musl"],
+  "linux-arm64": ["codex-linux-arm64", "aarch64-unknown-linux-musl"],
+});
+
+/** Native digests of provenance-verified @openai/codex release artifacts, used
+ * only as each platform's runtime identity. Being listed here admits nothing:
+ * local execution requires CODEX_PINNED_NATIVE_DIGESTS. Derivation:
+ * docs/qualification/cloud-worker-qualification-requirements.md, section 3. */
+const CODEX_PLATFORM_NATIVE_DIGESTS: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
+  "0.146.0": Object.freeze({
+    "darwin-arm64": "ae1d3ffe6d48aec6a4dc3f50e7eb8e0d11962485a6a9406c5a7012139383da02",
+    "linux-x64": "2e863156ed35ecc5253b1e2f907a9143077b9f7cb51942070c61996471ff6e04",
+    "linux-arm64": "cb5e8cb8a333a408ce6adbe0d4fad1845c69772c2216af7c1f88c98a11460dc6",
+  }),
+});
+
+function digestFor(table: Readonly<Record<string, Readonly<Record<string, string>>>>, version: string, target: CodexHostTarget) {
+  const byPlatform = Object.hasOwn(table, version) ? table[version] : undefined;
+  const key = `${target.platform}-${target.arch}`;
+  return byPlatform && Object.hasOwn(byPlatform, key) ? byPlatform[key] : undefined;
+}
+
+export function codexPinnedNativeDigest(version: string, target: CodexHostTarget): string | undefined {
+  return digestFor(CODEX_PINNED_NATIVE_DIGESTS, version, target);
+}
+
+/** The runtime identity this host's Codex executable has. Never another
+ * platform's identity; a platform without a verified artifact has none. */
+export function codexHostRuntimeArtifact(target: CodexHostTarget, version = CODEX_EVALUATED_CLI_VERSION): HarnessRuntimeArtifactIdentity {
+  const executableSha256 = digestFor(CODEX_PLATFORM_NATIVE_DIGESTS, version, target);
+  if (!executableSha256) {
+    throw new Error(`There is no codex/v1 runtime identity for ${target.platform}-${target.arch} (Codex ${version}).`);
+  }
+  return { ...CODEX_V1_RUNTIME_ARTIFACT, version, executableSha256 };
+}
+
+/** Remote-only adapters execute solely inside the admitted sandbox image and
+ * never run Codex on the worker host. */
+export interface CodexExecutionMode { remoteOnlyImageDigest?: string }
+
+function codexRemoteRuntimeArtifact(imageDigest: string): HarnessRuntimeArtifactIdentity {
+  return {
+    schemaVersion: "harness-runtime-artifact/v1",
+    kind: "CONTAINER_IMAGE",
+    name: "codex-image",
+    version: CODEX_EVALUATED_CLI_VERSION,
+    executableSha256: null,
+    imageDigest,
+  };
+}
 const REMOTE_OPENROUTER_CONFIG_OVERRIDES = [
   'model_provider="mission-control-openrouter"',
   'model_providers.mission-control-openrouter.name="OpenRouter"',
@@ -132,9 +194,16 @@ export class CodexV1ExecutorAdapter implements HarnessExecutorAdapter<CodexPrepa
     private readonly executable = process.env.CODEX_EXECUTABLE ?? "codex",
     private readonly runner: ProcessRunner = runCodexProcess,
     private readonly resolveExecutableDigest: ExecutableDigestResolver = executableDigest,
-  ) {}
+    private readonly host: CodexHostTarget = CURRENT_HOST,
+    private readonly mode: CodexExecutionMode = {},
+  ) {
+    if (mode.remoteOnlyImageDigest !== undefined && !/^sha256:[a-f0-9]{64}$/.test(mode.remoteOnlyImageDigest)) {
+      throw new Error("Codex remote-only image digest must be a lowercase sha256 digest.");
+    }
+  }
 
   capabilities(): ExecutorCapabilities {
+    const remoteOnlyImage = this.mode.remoteOnlyImageDigest;
     return {
       contractVersion: GENERIC_HARNESS_CONTRACT_VERSION,
       adapter: "codex",
@@ -142,8 +211,8 @@ export class CodexV1ExecutorAdapter implements HarnessExecutorAdapter<CodexPrepa
       displayName: "Codex CLI",
       provider: "openai",
       capabilityManifest: CODEX_V1_HARNESS_MANIFEST,
-      runtimeArtifact: CODEX_V1_RUNTIME_ARTIFACT,
-      executionBackends: ["persistent-worker", "remote-sandbox"],
+      runtimeArtifact: remoteOnlyImage ? codexRemoteRuntimeArtifact(remoteOnlyImage) : codexHostRuntimeArtifact(this.host),
+      executionBackends: remoteOnlyImage ? ["remote-sandbox"] : ["persistent-worker", "remote-sandbox"],
       authority: NO_HARNESS_AUTHORITY,
       supportsCancel: true,
       supportsResume: false,
@@ -214,8 +283,15 @@ export class CodexV1ExecutorAdapter implements HarnessExecutorAdapter<CodexPrepa
     request: ExecutorRequest,
     context: HarnessExecutionContext,
   ): Promise<CodexPreparedExecution> {
-    const executableSha256 = await this.resolveExecutableDigest(this.executable);
-    if (executableSha256 !== CODEX_V1_RUNTIME_ARTIFACT.executableSha256) {
+    if (this.mode.remoteOnlyImageDigest) {
+      throw new Error("Codex is configured remote-only; local execution on the worker host is refused.");
+    }
+    // Local execution requires this host's own admitted pin; another platform's
+    // evaluation (or an unadmitted platform's own binary) never satisfies it.
+    const admittedSha256 = codexPinnedNativeDigest(CODEX_EVALUATED_CLI_VERSION, this.host);
+    const executableSha256 = await this.resolveExecutableDigest(this.executable, this.host);
+    if (!admittedSha256 || executableSha256 !== admittedSha256
+      || executableSha256 !== codexHostRuntimeArtifact(this.host).executableSha256) {
       throw new Error("Codex executable does not match the frozen runtime-artifact identity.");
     }
     const outputDirectory = await mkdtemp(path.join(tmpdir(), "mc-codex-v1-"));
@@ -396,8 +472,8 @@ export class CodexV1ExecutorAdapter implements HarnessExecutorAdapter<CodexPrepa
         capabilityManifestSha256: harnessCapabilityManifestDigest(CODEX_V1_HARNESS_MANIFEST),
         effectiveConfigSha256: CODEX_V1_HARNESS_MANIFEST.effectiveConfigSha256,
         executableSha256: handle.prepared.executableSha256,
-        runtimeArtifact: CODEX_V1_RUNTIME_ARTIFACT,
-        runtimeArtifactDigest: harnessRuntimeArtifactDigest(CODEX_V1_RUNTIME_ARTIFACT),
+        runtimeArtifact: codexHostRuntimeArtifact(this.host),
+        runtimeArtifactDigest: harnessRuntimeArtifactDigest(codexHostRuntimeArtifact(this.host)),
         imageDigest: null,
         requestSha256: handle.prepared.requestSha256,
         providerMetadata: boundedProviderMetadata({
@@ -522,11 +598,11 @@ export class CodexV1ExecutorAdapter implements HarnessExecutorAdapter<CodexPrepa
         await access(this.executable, constants.X_OK);
       }
       const version = await executableVersion(this.executable);
-      if (version !== "codex-cli 0.146.0") {
-        return { status: "UNAVAILABLE", checkedAt: Date.now(), adapter: "codex", version: "v1", details: `Expected codex-cli 0.146.0, found ${version || "unknown"}.` };
+      if (version !== `codex-cli ${CODEX_EVALUATED_CLI_VERSION}`) {
+        return { status: "UNAVAILABLE", checkedAt: Date.now(), adapter: "codex", version: "v1", details: `Expected codex-cli ${CODEX_EVALUATED_CLI_VERSION}, found ${version || "unknown"}.` };
       }
-      const executableSha256 = await executableDigest(this.executable);
-      const expectedSha256 = CODEX_PINNED_NATIVE_DIGESTS[`${process.platform}-${process.arch}`];
+      const executableSha256 = await this.resolveExecutableDigest(this.executable, this.host);
+      const expectedSha256 = codexPinnedNativeDigest(CODEX_EVALUATED_CLI_VERSION, this.host);
       if (!expectedSha256 || executableSha256 !== expectedSha256) {
         return { status: "UNAVAILABLE", checkedAt: Date.now(), adapter: "codex", version: "v1", details: "Codex native executable does not match the evaluated platform digest." };
       }
@@ -923,7 +999,7 @@ async function execFileResult(executable: string, argv: string[]) {
   });
 }
 
-async function executableDigest(executable: string) {
+export async function executableDigest(executable: string, target: CodexHostTarget = CURRENT_HOST) {
   let resolved = path.isAbsolute(executable) || executable.includes(path.sep) ? executable : undefined;
   if (!resolved) {
     for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
@@ -936,19 +1012,28 @@ async function executableDigest(executable: string) {
   }
   if (!resolved) return null;
   const wrapper = await realpath(resolved).catch(() => resolved!);
-  const native = await codexNativeExecutable(wrapper);
-  const data = await readFile(native).catch(() => null);
+  const native = await codexNativeExecutable(wrapper, target);
+  const data = native ? await readFile(native).catch(() => null) : null;
   if (!data) return null;
   const { createHash } = await import("node:crypto");
   return createHash("sha256").update(data).digest("hex");
 }
 
-async function codexNativeExecutable(wrapper: string) {
+/** The native binary the @openai/codex wrapper would launch on `target`,
+ * following Node's lookup order for the platform package (nearest
+ * `node_modules` first). Null when no platform package is installed. */
+export async function codexNativeExecutable(wrapper: string, target: CodexHostTarget = CURRENT_HOST): Promise<string | null> {
   if (!wrapper.endsWith(".js")) return wrapper;
-  const target = process.platform === "darwin" && process.arch === "arm64"
-    ? ["@openai", "codex-darwin-arm64", "vendor", "aarch64-apple-darwin", "bin", "codex"]
-    : null;
-  if (!target) return wrapper;
-  const packageRoot = path.dirname(path.dirname(wrapper));
-  return path.join(packageRoot, "node_modules", ...target);
+  const nativePackage = CODEX_NATIVE_PACKAGES[`${target.platform}-${target.arch}`];
+  if (!nativePackage) return wrapper;
+  const [packageName, triple] = nativePackage;
+  for (let directory = path.dirname(wrapper); ; directory = path.dirname(directory)) {
+    if (path.basename(directory) !== "node_modules") {
+      const packageRoot = path.join(directory, "node_modules", "@openai", packageName);
+      if (await access(path.join(packageRoot, "package.json")).then(() => true, () => false)) {
+        return path.join(packageRoot, "vendor", triple, "bin", "codex");
+      }
+    }
+    if (path.dirname(directory) === directory) return null;
+  }
 }

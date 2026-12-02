@@ -10,6 +10,7 @@ import {
   validateServiceCommandEnvelope,
   type ServiceCommandEnvelope,
 } from "./lib/serviceCommandAuth";
+import { evaluateServiceIdentityBinding } from "./lib/serviceIdentityBinding";
 
 const envelope = v.object({
   serviceId: v.string(),
@@ -1290,6 +1291,12 @@ async function authorize(ctx: any, candidate: ServiceCommandEnvelope, payloadJso
     const reason = !secret ? "service-command-secret-not-configured" : syntaxError ?? (payloadDigest !== candidate.payloadDigest ? "payload-digest-mismatch" : "signature-invalid");
     await ctx.runMutation(internal.serviceCommands.deny, { envelope: candidate, signatureStatus, reason });
     throw new Error(`Service command denied (${reason}).`);
+  }
+  // Opt-in binding of the service identity to projects/repositories; unset keeps legacy behavior.
+  const binding = evaluateServiceIdentityBinding(process.env.MISSION_CONTROL_SERVICE_BINDINGS, candidate);
+  if ("reason" in binding) {
+    await ctx.runMutation(internal.serviceCommands.deny, { envelope: candidate, signatureStatus: "VALID", reason: binding.reason });
+    throw new Error(`Service command denied (${binding.reason}).`);
   }
   try {
     const payload = JSON.parse(payloadJson);

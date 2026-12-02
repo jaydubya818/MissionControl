@@ -1,0 +1,53 @@
+{
+  "note": "Deliberately broken variants of verifier-selftest-fixture.html, used only to prove the verifier fails the right criterion. Each replacement must match the base fixture exactly once, otherwise the self-test aborts.",
+  "defects": [
+    {
+      "name": "unsafe-render",
+      "description": "Task titles are inserted with innerHTML.",
+      "expectFail": ["TODO-SAFE-01"],
+      "replace": [{ "from": "title.textContent = task.title;", "to": "title.innerHTML = task.title;" }]
+    },
+    {
+      "name": "wrong-counts",
+      "description": "Active count reports the total instead of the not-completed tasks.",
+      "expectFail": ["TODO-CNT-01"],
+      "replace": [{ "from": "const active = total - completed;", "to": "const active = total;" }]
+    },
+    {
+      "name": "silent-persistence-failure",
+      "description": "A failed storage write is swallowed without telling the user.",
+      "expectFail": ["TODO-PER-02", "TODO-PER-03"],
+      "replace": [{ "from": "        persistenceError.textContent = SAVE_FAILED;", "to": "        void error;" }]
+    },
+    {
+      "name": "no-persistence",
+      "description": "State is never written to storage.",
+      "expectFail": ["TODO-PER-01"],
+      "replace": [{ "from": "window.localStorage.setItem(KEY, JSON.stringify(tasks));", "to": "void JSON.stringify(tasks);" }]
+    },
+    {
+      "name": "no-focus-indicator",
+      "description": "Focus outlines are removed with nothing in their place.",
+      "expectFail": ["TODO-KBD-02"],
+      "replace": [{ "from": ":focus-visible { outline: 3px solid #b35900; outline-offset: 2px; }", "to": "*:focus, *:focus-visible { outline: none !important; }" }]
+    },
+    {
+      "name": "accepts-empty",
+      "description": "Empty and whitespace-only titles are accepted.",
+      "expectFail": ["TODO-VAL-01", "TODO-VAL-02"],
+      "replace": [{ "from": "if (!title) {", "to": "if (false) {" }]
+    },
+    {
+      "name": "horizontal-overflow",
+      "description": "Main content has a minimum width wider than a phone.",
+      "expectFail": ["TODO-RESP-01"],
+      "replace": [{ "from": "main { max-width: 40rem;", "to": "main { min-width: 420px; max-width: 40rem;" }]
+    },
+    {
+      "name": "normalizes-unicode",
+      "description": "Titles are NFC-normalized before saving.",
+      "expectFail": ["TODO-UNI-03"],
+      "replace": [{ "from": "const title = raw.trim();", "to": "const title = raw.trim().normalize(\"NFC\");" }]
+    }
+  ]
+}

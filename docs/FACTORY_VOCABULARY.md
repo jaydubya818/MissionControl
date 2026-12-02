@@ -187,16 +187,18 @@ variant has fewer than 30 samples, the comparison is labeled `LOW_SAMPLE`;
 otherwise it is labeled `OBSERVED_COMPARISON`. The result always reports
 `statisticallySignificant: false` and `autoPromote: false`
 (`convex/lib/factoryLearning.ts`). A recommendation does not approve itself,
-change production configuration, or authorize implementation.
+change production configuration, or authorize implementation. It is a
+necessary condition for promotion: a held, rejected, or missing comparison
+cannot become governed Mission work (`convex/factory/metaLoop.ts`).
 
 **Meta-loop** — The governed loop by which the factory improves its own
 configuration: signals are ingested, clustered, turned into candidates, placed
 in a review inbox, tested through a human-approved canonical experiment, and
 compared through an advisory Promotion recommendation. After the experiment is
-complete, a human with Factory approval permission may promote the candidate
-into a submitted Mission plan; a separate human plan approval still gates
-implementation. The loop may not self-authorize, mutate governance, bypass
-verification, or become a token sink.
+complete and its comparison recommends promotion, a human with Factory approval
+permission may promote the candidate into a submitted Mission plan; a separate
+human plan approval still gates implementation. The loop may not
+self-authorize, mutate governance, bypass verification, or become a token sink.
 
 **Recursive improvement boundary** — The invariant that the system improving the
 factory is subject to the same policy, verification, and acceptance controls as

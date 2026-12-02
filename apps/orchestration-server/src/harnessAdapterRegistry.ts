@@ -197,8 +197,15 @@ function validateManifest(capabilities: HarnessExecutorCapabilities, manifest: H
     || manifest.identity.adapterVersion !== capabilities.version) {
     throw new Error(`Harness manifest identity does not match ${bindingKey(capabilities)}.`);
   }
-  if (manifest.admission.executionBackends.length !== capabilities.executionBackends.length
-    || manifest.admission.executionBackends.some((backend) => !capabilities.executionBackends.includes(backend as HarnessExecutionBackend))) {
+  // The only permitted narrowing: a remote-only registration whose identity is
+  // the sandbox image, never a worker-host executable. It removes local
+  // backends; it can never add one.
+  const narrowedToRemoteOnly = capabilities.executionBackends.length === 1
+    && capabilities.executionBackends[0] === "remote-sandbox"
+    && manifest.admission.executionBackends.includes("remote-sandbox")
+    && capabilities.runtimeArtifact.kind === "CONTAINER_IMAGE";
+  if (!narrowedToRemoteOnly && (manifest.admission.executionBackends.length !== capabilities.executionBackends.length
+    || manifest.admission.executionBackends.some((backend) => !capabilities.executionBackends.includes(backend as HarnessExecutionBackend)))) {
     throw new Error(`Harness manifest execution backends do not match ${bindingKey(capabilities)}.`);
   }
   const manifestSupportsCancel = manifest.cancellation.support === "SUPPORTED" || manifest.cancellation.support === "PARTIAL";

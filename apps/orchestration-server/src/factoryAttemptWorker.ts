@@ -72,7 +72,19 @@ import type { IsolatedExecutorResult } from "./isolatedInvocationAdapter.js";
 
 export const FACTORY_ATTEMPT_LEASE_DURATION_MS = 120_000;
 export const LOCAL_CANDIDATE_RECOVERY_FAILURE_CODE = "GITHUB_APP_RUNTIME_CREDENTIALS_MISSING";
-const HEARTBEAT_INTERVAL_MS = 20_000;
+export const HEARTBEAT_INTERVAL_MS = 20_000;
+
+/**
+ * Last instant at which execution may continue without a confirmed renewal.
+ * Heartbeats run every interval, so a stop is detected by deadline + interval,
+ * which is one full interval before the earliest possible lease expiry.
+ */
+export function unconfirmedLeaseDeadline(
+  confirmedFrom: number,
+  timing: { leaseDurationMs: number; heartbeatIntervalMs: number },
+) {
+  return confirmedFrom + timing.leaseDurationMs - 2 * timing.heartbeatIntervalMs;
+}
 const MAX_RESULT_BYTES = 64_000;
 const execFileAsync = promisify(execFile);
 
@@ -181,6 +193,8 @@ export interface FactoryAttemptWorkerStatus {
 }
 
 export interface FactoryAttemptWorkerDependencies {
+  /** Fixture injection only; production uses the lease and heartbeat constants. */
+  leaseTiming?: { leaseDurationMs: number; heartbeatIntervalMs: number };
   ensureFactoryWorktree: typeof ensureFactoryWorktree;
   ensureVerificationWorktree: typeof ensureVerificationWorktree;
   prepareFactoryDependencies?: typeof prepareFactoryDependencies;
@@ -279,6 +293,7 @@ export const DEFAULT_DEPENDENCIES: FactoryAttemptWorkerDependencies = {
 
 export class FactoryAttemptWorker {
   private readonly active = new Map<string, AbortController>();
+  private readonly pendingClaims = new Map<string, { leaseId: string; sentAt: number }>();
   private readonly activeTasks = new Set<Promise<void>>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
@@ -471,19 +486,34 @@ export class FactoryAttemptWorker {
   }
 
   private async execute(run: any, controller: AbortController) {
-    const leaseId = randomUUID();
+    const runKey = String(run._id);
+    const pendingClaim = this.pendingClaims.get(runKey);
+    const leaseId = pendingClaim?.leaseId ?? randomUUID();
     const verificationAttempt = run.attemptPurpose === "VERIFICATION";
-    const claim = await this.command(
-      verificationAttempt ? "claimVerificationAttempt" : "claimFactoryAttempt",
-      verificationAttempt ? "verification:claim" : "attempts.claim",
-      run,
-      {
-      workflowRunId: run._id,
-      leaseId,
-      leaseDurationMs: FACTORY_ATTEMPT_LEASE_DURATION_MS,
-      workerId: this.identity?.workerId,
-      workerSessionId: this.identity?.sessionId,
-    });
+    const timing = this.dependencies.leaseTiming
+      ?? { leaseDurationMs: FACTORY_ATTEMPT_LEASE_DURATION_MS, heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS };
+    // A retried claim keeps the first send time: MC's lease (if committed) dates from it.
+    const claimSentAt = pendingClaim?.sentAt ?? Date.now();
+    let claim: any;
+    try {
+      claim = await this.command(
+        verificationAttempt ? "claimVerificationAttempt" : "claimFactoryAttempt",
+        verificationAttempt ? "verification:claim" : "attempts.claim",
+        run,
+        {
+        workflowRunId: run._id,
+        leaseId,
+        leaseDurationMs: timing.leaseDurationMs,
+        workerId: this.identity?.workerId,
+        workerSessionId: this.identity?.sessionId,
+      });
+    } catch (error) {
+      // Unknown outcome: MC may have committed this lease. Retry with the same
+      // lease ID; MC returns it only if nothing ran and it is still live (D-5).
+      this.pendingClaims.set(runKey, { leaseId, sentAt: claimSentAt });
+      throw error;
+    }
+    this.pendingClaims.delete(runKey);
     if (!claim?.claimed) return;
     const workerLeaseIdentity = claim.lease?.workerId ? {
       workerId: claim.lease.workerId,
@@ -493,60 +523,100 @@ export class FactoryAttemptWorker {
 
     let heartbeatTask: Promise<void> | null = null;
     let leaseHealthy = true;
+    // Local send time of the request behind the last confirmed lease. MC's
+    // expiry is at least this plus the lease duration, so execution stops by
+    // the unconfirmed deadline, strictly before the lease can expire.
+    let leaseConfirmedFrom = claimSentAt;
+    const loseLease = (reason: string) => {
+      leaseHealthy = false;
+      this.lastError = reason;
+      controller.abort();
+    };
     const heartbeat = setInterval(() => {
-      if (heartbeatTask || controller.signal.aborted) return;
+      if (controller.signal.aborted) return;
+      if (Date.now() >= unconfirmedLeaseDeadline(leaseConfirmedFrom, timing)) {
+        loseLease("Attempt lease could not be confirmed within its TTL budget; execution stopped before expiry.");
+        return;
+      }
+      if (heartbeatTask) return;
       heartbeatTask = (async () => {
+        const sentAt = Date.now();
+        let result: any;
         try {
-          const result = await this.command(
+          result = await this.command(
             verificationAttempt ? "renewVerificationAttempt" : "renewFactoryAttempt",
             verificationAttempt ? "verification:renew" : "attempts.renew",
             run,
             {
             workflowRunId: run._id,
             leaseId,
-            leaseDurationMs: FACTORY_ATTEMPT_LEASE_DURATION_MS,
+            leaseDurationMs: timing.leaseDurationMs,
             ...workerLeaseIdentity,
           });
-          if (!result?.renewed || result.cancellationRequested) throw new Error(`Attempt lease renewal rejected or cancellation requested (${result?.reason ?? "unknown"}).`);
         } catch (error) {
-          leaseHealthy = false;
-          this.lastError = safeError(error);
-          controller.abort();
+          // Unknown outcome (transport). Retry next interval; the deadline
+          // check above still stops execution before the lease can expire.
+          this.lastError = `Heartbeat unconfirmed; retrying inside the TTL budget (${safeError(error)}).`;
+          return;
         }
+        // A definite MC answer (fenced, expired, cancelled) stops at once.
+        if (!result?.renewed || result.cancellationRequested) {
+          loseLease(`Attempt lease renewal rejected or cancellation requested (${result?.reason ?? "unknown"}).`);
+          return;
+        }
+        leaseConfirmedFrom = Math.max(leaseConfirmedFrom, sentAt);
+        if (this.lastError?.startsWith("Heartbeat unconfirmed")) this.lastError = null;
       })().finally(() => {
         heartbeatTask = null;
       });
-    }, HEARTBEAT_INTERVAL_MS);
+    }, timing.heartbeatIntervalMs);
 
     const report = async (packet: any) => {
       if (packet?.terminal) {
         clearInterval(heartbeat);
-        if (heartbeatTask) await heartbeatTask;
+        // A lost lease never waits on a renewal that may never answer.
+        if (heartbeatTask && leaseHealthy) await heartbeatTask;
       }
       if (!leaseHealthy) throw new Error("Factory attempt lease was lost before evidence could be recorded.");
-      return await this.command(
+      const send = async (outgoing: any) => await this.command(
         verificationAttempt ? "reportVerificationAttempt" : "reportFactoryAttempt",
         verificationAttempt ? "verification:report" : "attempts.report",
         run,
         {
         workflowRunId: run._id,
         leaseId,
-        packet,
+        packet: outgoing,
         ...workerLeaseIdentity,
       });
+      if (packet?.terminal && packet.terminal.status !== "COMPLETED" && controller.signal.aborted) {
+        // Only MC records operator cancellation: it terminates the Attempt and
+        // fences the lease, so a healthy lease plus a local abort means worker
+        // shutdown or an evidence failure, never an operator cancellation.
+        const { terminal, ...evidence } = packet;
+        if (this.stopped) {
+          // Leave the lease to expire: MC then classifies the Attempt LOST and
+          // requires a replacement (remote backends: RETRYABLE_INFRA).
+          if (Object.keys(evidence).length) await send(evidence);
+          throw new Error("Worker shutdown interrupted the Attempt; its lease is left to expire for LOST reconciliation.");
+        }
+        return await send({ ...evidence, terminal: { ...terminal, status: "FAILED" } });
+      }
+      return await send(packet);
     };
     const assertActive = async () => {
       controller.signal.throwIfAborted();
-      if (heartbeatTask) await heartbeatTask;
+      if (heartbeatTask && leaseHealthy) await heartbeatTask;
       if (!leaseHealthy) throw new Error("Attempt authority was lost.");
+      const sentAt = Date.now();
       try {
         const result = await this.command(
           verificationAttempt ? "renewVerificationAttempt" : "renewFactoryAttempt",
           verificationAttempt ? "verification:renew" : "attempts.renew", run,
-          { workflowRunId: run._id, leaseId, leaseDurationMs: FACTORY_ATTEMPT_LEASE_DURATION_MS, ...workerLeaseIdentity },
+          { workflowRunId: run._id, leaseId, leaseDurationMs: timing.leaseDurationMs, ...workerLeaseIdentity },
         );
         if (!result?.renewed || result.cancellationRequested) throw new Error("Attempt authority was lost or cancelled.");
         controller.signal.throwIfAborted();
+        leaseConfirmedFrom = Math.max(leaseConfirmedFrom, sentAt);
       } catch (error) {
         leaseHealthy = false;
         controller.abort();

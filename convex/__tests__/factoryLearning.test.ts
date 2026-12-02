@@ -273,7 +273,7 @@ describe("Factory Learning deterministic domain", () => {
     const queryResults = [
       suggestion,
       { allowed: true, actorId: "operator-2", projectExists: true },
-      { experiment: { _id: "experiment-1", status: "COMPLETED" } },
+      { experiment: { _id: "experiment-1", status: "COMPLETED" }, recommendation: { recommendation: "PROMOTION_RECOMMENDED" } },
       { _id: "project-1", githubRepo: "sellerfi/marketplace", githubBranch: "main" },
       true,
       { workflowId: "feature-dev", version: 3, active: true },

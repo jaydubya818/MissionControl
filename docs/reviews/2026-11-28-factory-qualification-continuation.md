@@ -63,10 +63,10 @@ Retain both: neither widens any permission or weakens a gate.
 
 | Category | Entries |
 | --- | --- |
-| Human owner after workload submission | None (no workload submitted) |
+| Human owner after workload submission | None so far |
 | External assistant (Claude) | Dependency pin repair `54a36ed`; readiness diagnostic and docs (this commit) |
 | Factory-managed recovery | None — no factory run exists |
-| Mandatory governance approvals | Granted by owner: hosted qualification environment, owner bootstrap, isolated repo. **Pending:** one GitHub confirmation click to create the dedicated App |
+| Mandatory governance approvals | Granted by owner: hosted qualification environment, owner bootstrap, isolated repo, GitHub App creation and install. **Pending:** plan approval needs an identity other than the plan author |
 | Infrastructure configuration | New Convex deployment and Vercel project, service identity vars, owner bootstrap vars (removal pending verification), isolated repo `mc-qualification-todo`. Worker launch requires `TMPDIR` (launcher handles it) |
 
 ## `@hono/node-server` 2.x compatibility (run on `54a36ed` + this commit)
@@ -84,31 +84,61 @@ Retain both: neither widens any permission or weakens a gate.
 | Supported Node | **Finding:** 2.x requires Node >= 20 but root `engines.node` said `>=18.0.0`. CI runs 20 and 24 only. Root engines raised to `>=20.0.0` so the declared contract matches what is built and tested |
 | Not applicable | MCP transport and streaming responses (not served by this package); `@modelcontextprotocol/sdk` accepts the pinned range |
 
-## GitHub App for publication (open)
+## GitHub App for publication (done) and factory progress (2026-11-29)
 
-The existing App key in `.env.local` is not used. A dedicated App named
-"Mission Control Qualification" is required, with access to
-`jaydubya818/mc-qualification-todo` only. Creating it through GitHub's manifest
-flow needs a human click on GitHub's confirmation page; programmatic form
-submission in the owner's signed-in session was blocked and was not worked
-around. Settings and the minimum action are in the final message of this
-session. Nothing is published until this exists and the repository connection
-passes the approval gate.
+**GitHub App.** Dedicated App "Mission Control Qualification" (App ID 5979205,
+installation 187164579) is installed only on `jaydubya818/mc-qualification-todo`
+with Metadata:read, Contents:write, Pull requests:write, Checks:read.
+Permissions and repository isolation were verified through the App API. The
+existing App's key was never copied. Incident: during setup an environment
+listing printed the new key's PEM body in this session's output. The key was
+rotated at once, the replacement verified (HTTP 200 on the App endpoint), the
+exposed key deleted on GitHub, and the new key stored mode 600 off-repo. The
+App was uninstalled at the time, so no repository was reachable with it.
+Lesson: list env var names only, never values.
+
+**Admission and planning prerequisites.** Worker `jays-macbook-pro-qualification`
+READY (`/ready`: backend, configuration, accounting, factoryExecution all
+READY); Factory Version `factory-v1-c7cf3c9b` readiness passed and activated;
+flags `missions.plan-release-v1` and `missions.spec-intake-v1` enabled;
+Project Constitution r1 active.
+
+**Mission intake.**
+- `ms7rky2vdwavsa4s1w6nfm3bjd8k45p7` (this session): Mission Spec r6 reached
+  "Quality passed" (12/12 sections, zero findings) and was finalized
+  planning-ready. Getting there required fixing, in the Mission definition,
+  the repository/team/owner/code scope (the Spec inherits repository scope
+  from the Mission) and removing a placeholder trigger (the repository name
+  contains "todo"). A planning run is QUEUED for it.
+- `ms7zvekr7smczcq8t55g8b2j198k4qqv` (another session): Spec r1, factory
+  planning run `m57rjxptxpappctckfq9yzdw7h8k4n9w` SUCCEEDED on exact SHA
+  `8938f7ebf4f2`, producing a plan with 2 WorkOrders and 4 assertions, each
+  requiring independent browser validation. Submitted as plan revision 1.
+  Two Missions for one delivery is duplicate intake: ms7zvekr is the
+  critical-path Mission; ms7rky2v stays a non-executing draft.
+
+**Blocker (control working as designed).** `missions:approvePlan` rejects with
+"A plan author cannot approve the same plan revision". The plan was submitted
+under the only authenticated operator identity (`jaydubya818@gmail.com`), and
+that identity is also the only approver, so no WorkOrder can be released. The
+control was not bypassed. Needed: a second authenticated operator identity
+with plan-approval authority in the qualification company, or a different
+identity to submit.
 
 ## Scorecard
 
 | Requirement | Result | Basis |
 | --- | --- | --- |
 | Authenticated control plane | PASS (partial) | Dedicated Clerk-mode deployment `adept-goldfish-756` + Vercel UI live; owner signed in and bootstrapped; service identity created off-repo (mode 600). Records not yet created |
-| Admitted worker and runtime | BLOCKED | Runtime checks pass locally; admission unverified |
+| Admitted worker and runtime | PASS | worker READY, factory version activated, flags enabled |
 | Real model execution | NOT RUN | |
-| Factory-generated plan / tasks / assignments | NOT RUN | |
+| Factory-generated plan / tasks / assignments | IN PROGRESS | plan generated by the factory (run `m57rjxpt…`, 2 WorkOrders); approval blocked by author≠approver control; no WorkOrders released |
 | Dependency-aware and parallel execution | NOT RUN | |
 | Candidate integration | NOT RUN | |
 | Independent verification, running-app acceptance, browser verification | NOT RUN | |
 | Factory-managed repair, recovery, durable execution, duplicate protection | NOT RUN | |
 | Clean repeat | NOT RUN | |
-| Required integration checks | IN PROGRESS | Local orchestration tests and live hono smoke pass; CI on the final head not yet confirmed |
+| Required integration checks | PASS | all 15 checks pass on PR #251 head `75e5a9b` |
 | Dependency-policy gate | PASS | audit gate 0 advisories on `54a36ed` |
 | GitHub commits and pushes | PASS (for work done) | `54a36ed` pushed; this record's commit follows |
 | Accessible application and evidence | NOT RUN | no application generated |

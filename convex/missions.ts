@@ -366,6 +366,22 @@ async function resolveOperator(ctx: any) {
   };
 }
 
+/**
+ * Narrow single-owner waiver of plan author/approver separation. Applies only
+ * when this deployment names this exact workspace in
+ * MC_SINGLE_OWNER_SELF_APPROVAL_PROJECT_ID and the company has exactly one
+ * active operator, who is the approver. Otherwise separation still applies.
+ */
+async function singleOwnerSelfApprovalApplies(ctx: any, project: Doc<"projects">, actorId: string) {
+  const configured = process.env.MC_SINGLE_OWNER_SELF_APPROVAL_PROJECT_ID?.trim();
+  if (!configured || configured !== String(project._id) || !project.tenantId) return false;
+  const operators = await ctx.db.query("operators")
+    .withIndex("by_tenant", (q: any) => q.eq("tenantId", project.tenantId))
+    .collect();
+  const active = operators.filter((operator: Doc<"operators">) => operator.active);
+  return active.length === 1 && active[0].authId === actorId;
+}
+
 async function loadPlanningRunBinding(
   ctx: MutationCtx,
   mission: Doc<"missions">,
@@ -1235,7 +1251,20 @@ export const approvePlan = mutation({
     }
     const operator = await resolveOperator(ctx);
     if (operator.actorSource === "AUTHENTICATED" && plan.submittedBy === operator.actorId) {
-      throw new Error("A plan author cannot approve the same plan revision");
+      if (!(await singleOwnerSelfApprovalApplies(ctx, project, operator.actorId))) {
+        throw new Error("A plan author cannot approve the same plan revision");
+      }
+      await ctx.db.insert("activities", {
+        tenantId: mission.tenantId,
+        projectId: mission.projectId,
+        actorType: "HUMAN",
+        actorId: operator.actorId,
+        action: "PLAN_SELF_APPROVED_SINGLE_OWNER",
+        description: "Single-owner waiver: the only active operator approved the plan they submitted.",
+        targetType: "MISSION_PLAN",
+        targetId: String(plan._id),
+        metadata: { missionId: mission._id, missionPlanId: plan._id, waiver: "SINGLE_OWNER_SELF_APPROVAL" },
+      });
     }
     const now = Date.now();
     const releaseKey = missionPlanReleaseKey(String(plan._id));
