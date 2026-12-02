@@ -1150,7 +1150,11 @@ function lintScript() {
 }
 
 function typecheckScript() {
-  return `import { spawnSync } from "node:child_process";\nconst result = spawnSync("tsc", ["--project", "tsconfig.json", "--noEmit"], { cwd: process.cwd(), encoding: "utf8" });\nprocess.stdout.write(result.stdout ?? "");\nprocess.stderr.write(result.stderr ?? "");\nprocess.exit(result.status ?? 1);\n`;
+  // Resolve tsc by absolute path, like the tsx loader in testScript: the verifier
+  // deliberately strips node_modules/.bin from PATH, so a bare "tsc" only worked
+  // where a global install happened to exist.
+  const tscPath = createRequire(import.meta.url).resolve("typescript/bin/tsc");
+  return `import { spawnSync } from "node:child_process";\nconst result = spawnSync(process.execPath, [${JSON.stringify(tscPath)}, "--project", "tsconfig.json", "--noEmit"], { cwd: process.cwd(), encoding: "utf8" });\nprocess.stdout.write(result.stdout ?? "");\nprocess.stderr.write(result.stderr ?? "");\nprocess.exit(result.status ?? 1);\n`;
 }
 
 function testScript() {
