@@ -1,0 +1,11 @@
+{
+  "contractId": "mc-qualification-todo/acceptance",
+  "contractVersion": "1.0.0",
+  "file": "acceptance-contract.json",
+  "fileSha256": "sha256:8d5b487a75cca26ab7f1340ebdd3f6da28f5823d8f36cbfaf7729332acdf4519",
+  "canonicalDigest": "sha256:f49d0d4904030fc1489c4b6e6eb3d2553c34718c924cd59147b0dae7222f7bcc",
+  "canonicalization": "canonicalDigest(\"mc.acceptance-contract/v1\", contract) using @mission-control/shared canonicalJson (sorted keys)",
+  "frozenAt": "2026-11-29",
+  "criteria": 34,
+  "modificationAuthority": "VERIFICATION"
+}
