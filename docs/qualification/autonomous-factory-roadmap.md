@@ -65,7 +65,7 @@ verified until reproduced or cited to source.
 | --- | --- |
 | Human owner | GitHub App creation and install clicks (2026-11-29); approvals recorded in chat: single-owner self-approval waiver, WO-001 revision + HUMAN_REVIEW, Mission 2 plan, verifier workflow/agent/route/Factory creation, verification-authority allowance (rev 2), `.gitignore` constraint (rev 3), second repair attempt (2026-12-02) |
 | External Claude | session 1: hono pin, readiness diagnostic, environment provisioning; session 2: bootstrap correction, auth fix; session 3: waiver, Mission 2 re-plan, stale planning-run cancel (temp internal mutation, removed), verifier stack creation, GitHub/readiness re-verification, revisions 2 and 3, run cancel/reopen/re-dispatch |
-| Factory-managed recovery / repair | WO-001 attempt 1 (blocked by authority check), attempt 2 (dirty tree), attempt 3 (dirty tree); attempt 4 dispatched with the corrected prompt |
+| Factory-managed recovery / repair | WO-001 attempt 1 (blocked by authority check), attempt 2 (dirty tree), attempt 3 (dirty tree); attempt 4 canceled as stale (revision 4); next dispatch waits on HUMAN_REVIEW for revision 4 |
 | Governance approvals pending | none open; every approval above was an explicit owner decision in chat |
 
 ## Blocker and smallest human action
@@ -215,7 +215,7 @@ lines, <= 14 files, $4 cap, plan estimate $5). Convex `adept-goldfish-756`.
 | Verification of attempts 2 and 3 | **FAILED**: `npm run test:browser` builds into untracked `dist/`, and the verifier rejects any run that leaves the worktree dirty. Correct behavior |
 | Root cause of the repeat | revision 3 added a positive constraint (commit a `.gitignore`), but `compileFactoryPrompt` read only `constraints`, not `positiveConstraints`, so the builder never saw it (fixed in 8575703 by a sibling session; deployed, and the attempt-4 manifest prompt contains the constraint) |
 | Cancellation side effect | `workflowRuns:requestCancellation` on the paused candidate also moved the WorkOrder to CANCELED; recovered with `reopenWorkOrder`, which revokes all approvals, so a new HUMAN_REVIEW decision is needed before re-dispatch |
-| Attempt 4 | dispatched 2026-12-02 under revision 3 (second and final attempt of that revision); result recorded below when known |
+| Attempt 4 | dispatched 2026-12-02 under revision 3, then made stale when the owner applied revision 4 (allow dependency changes: the change budget had forbidden the required `package.json`); canceled before the worker started it. WO-001 is reopened and waits on the owner's HUMAN_REVIEW approval of revision 4, then a fresh dispatch |
 
 Findings worth keeping:
 
