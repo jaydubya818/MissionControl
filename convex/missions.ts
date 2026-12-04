@@ -1,6 +1,6 @@
 import { requireCapabilityAdmission, capabilityPermitsValidator } from "./lib/capabilityAdmission";
 import { v } from "convex/values";
-import { mutation, query } from "./_generated/server";
+import { internalMutation, mutation, query } from "./_generated/server";
 import type { MutationCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
@@ -1553,6 +1553,38 @@ export const requestCorrectiveWork = mutation({
       idempotencyKey: args.idempotencyKey, metadata: { failedAssertionIds, reason: args.reason },
     });
     return { mission: updated, failedAssertionIds, created: true };
+  },
+});
+
+// Operator-only (not callable from clients): raise a Mission's corrective-iteration
+// cap on the owner's explicit decision. Only ever increases the cap, only while the
+// Mission is open, and always leaves an audit event naming the authorization.
+export const raiseCorrectiveIterationCap = internalMutation({
+  args: {
+    missionId: v.id("missions"),
+    maxCorrectiveIterations: v.number(),
+    authorization: v.string(),
+    reason: v.string(),
+    idempotencyKey: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const mission = await ctx.db.get(args.missionId);
+    if (!mission) throw new Error("Mission not found");
+    const duplicate = await ctx.db.query("missionEvents").withIndex("by_idempotency", (q) => q.eq("idempotencyKey", args.idempotencyKey)).first();
+    if (duplicate) return { mission, created: false };
+    if (["DONE", "CANCELED", "SUPERSEDED"].includes(mission.state)) throw new Error(`Mission is ${mission.state}`);
+    if (!Number.isInteger(args.maxCorrectiveIterations) || args.maxCorrectiveIterations <= mission.maxCorrectiveIterations) {
+      throw new Error("The cap can only be raised to a larger whole number");
+    }
+    const previous = mission.maxCorrectiveIterations;
+    await ctx.db.patch(mission._id, { maxCorrectiveIterations: args.maxCorrectiveIterations, updatedAt: Date.now() });
+    const updated = await ctx.db.get(mission._id);
+    if (updated) await logMissionEvent(ctx, {
+      mission: updated, eventType: "CORRECTIVE_ITERATION_CAP_RAISED", actorType: "HUMAN", actorId: "operator",
+      summary: `Corrective-iteration cap raised from ${previous} to ${args.maxCorrectiveIterations} (${args.authorization})`,
+      idempotencyKey: args.idempotencyKey, metadata: { previous, authorization: args.authorization, reason: args.reason },
+    });
+    return { mission: updated, created: true };
   },
 });
 
