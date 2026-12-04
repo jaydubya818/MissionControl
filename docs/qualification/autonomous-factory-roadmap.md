@@ -282,6 +282,33 @@ Update 2026-12-04 (attempts 6-7):
   Mission cap or fixing the comparison is a governance change that needs the
   owner's explicit decision.
 
+Update 2026-12-04 (attempts 8-15, first VERIFIED candidate):
+
+- Attempt 15 (revision 17, candidate 19c1a95 on `mc/ac5g918k53qr-o05a2zj5`) passed
+  independent verification with verdict VERIFIED. The run is PAUSED at
+  AWAITING_HUMAN_REVIEW. Review, publication and Mission acceptance remain human
+  gates and have not been taken.
+- Attempts 8-14 each failed for a distinct cause, all found by reproducing the
+  candidate's own `npm run test:browser` under a scratch HOME: executor refused to
+  commit because its sandbox cannot launch Chrome (revision 11 permits commit);
+  teardown race removing the temp profile (12); import of an uninstalled package
+  (13); `GET /json/new` rejected by Chrome 158 plus over-eager JSON.parse (14);
+  selector on a nonexistent aria-label (15); a real 320 px overflow because
+  Edit/Delete buttons rendered the full title (16); invalid selector and a same-tick
+  focus assertion (17).
+- Every verification command is the candidate's own `npm run test:browser`, which
+  the executor sandbox cannot run, so each defect surfaced only at verification
+  (about 20 minutes per cycle). Running the script to completion in a scratch copy
+  and filing all defects in one revision removed the one-defect-per-attempt loop.
+- The Mission cap was raised 3 -> 6 -> 12 by an audited operator action
+  (`missions:raiseCorrectiveIterationCap`, owner decisions in chat), after finding
+  that `requestCorrectiveWork` increments the count but dispatch requires
+  `correctiveIterations < max`, so the last iteration never dispatches. The
+  comparison is unchanged and still needs a fix. Spend recorded: $0 of the $5
+  Mission budget.
+- Open for the owner: REQ-001 text still says 1-200 characters while revision 8
+  adopted the frozen contract's 500; reconcile before acceptance.
+
 Findings worth keeping:
 
 - Verification needs an ACTIVE `VERIFICATION` Factory for the repository.
