@@ -8,11 +8,6 @@
  * @module
  */
 
-import type {
-  ApiFromModules,
-  FilterApi,
-  FunctionReference,
-} from "convex/server";
 import type * as activities from "../activities.js";
 import type * as agentDocuments from "../agentDocuments.js";
 import type * as agentHiring from "../agentHiring.js";
@@ -83,6 +78,7 @@ import type * as factory_replay from "../factory/replay.js";
 import type * as factory_workflows from "../factory/workflows.js";
 import type * as factoryMemory from "../factoryMemory.js";
 import type * as factoryPackageImports from "../factoryPackageImports.js";
+import type * as factoryRenewal from "../factoryRenewal.js";
 import type * as featureFlags from "../featureFlags.js";
 import type * as flakySteps from "../flakySteps.js";
 import type * as gatewayConnection from "../gatewayConnection.js";
@@ -258,6 +254,7 @@ import type * as lib_runtimeContract from "../lib/runtimeContract.js";
 import type * as lib_sandboxProfileAdmission from "../lib/sandboxProfileAdmission.js";
 import type * as lib_sanitize from "../lib/sanitize.js";
 import type * as lib_serviceCommandAuth from "../lib/serviceCommandAuth.js";
+import type * as lib_serviceIdentityBinding from "../lib/serviceIdentityBinding.js";
 import type * as lib_skillAutomation from "../lib/skillAutomation.js";
 import type * as lib_softwareFactoryControlPlane from "../lib/softwareFactoryControlPlane.js";
 import type * as lib_stateMachine from "../lib/stateMachine.js";
@@ -376,14 +373,12 @@ import type * as workflowRuns from "../workflowRuns.js";
 import type * as workflows from "../workflows.js";
 import type * as workspaceHostBindings from "../workspaceHostBindings.js";
 
-/**
- * A utility for referencing Convex functions in your app's API.
- *
- * Usage:
- * ```js
- * const myFunctionReference = api.myModule.myFunction;
- * ```
- */
+import type {
+  ApiFromModules,
+  FilterApi,
+  FunctionReference,
+} from "convex/server";
+
 declare const fullApi: ApiFromModules<{
   activities: typeof activities;
   agentDocuments: typeof agentDocuments;
@@ -455,6 +450,7 @@ declare const fullApi: ApiFromModules<{
   "factory/workflows": typeof factory_workflows;
   factoryMemory: typeof factoryMemory;
   factoryPackageImports: typeof factoryPackageImports;
+  factoryRenewal: typeof factoryRenewal;
   featureFlags: typeof featureFlags;
   flakySteps: typeof flakySteps;
   gatewayConnection: typeof gatewayConnection;
@@ -630,6 +626,7 @@ declare const fullApi: ApiFromModules<{
   "lib/sandboxProfileAdmission": typeof lib_sandboxProfileAdmission;
   "lib/sanitize": typeof lib_sanitize;
   "lib/serviceCommandAuth": typeof lib_serviceCommandAuth;
+  "lib/serviceIdentityBinding": typeof lib_serviceIdentityBinding;
   "lib/skillAutomation": typeof lib_skillAutomation;
   "lib/softwareFactoryControlPlane": typeof lib_softwareFactoryControlPlane;
   "lib/stateMachine": typeof lib_stateMachine;
@@ -748,10 +745,28 @@ declare const fullApi: ApiFromModules<{
   workflows: typeof workflows;
   workspaceHostBindings: typeof workspaceHostBindings;
 }>;
+
+/**
+ * A utility for referencing Convex functions in your app's public API.
+ *
+ * Usage:
+ * ```js
+ * const myFunctionReference = api.myModule.myFunction;
+ * ```
+ */
 export declare const api: FilterApi<
   typeof fullApi,
   FunctionReference<any, "public">
 >;
+
+/**
+ * A utility for referencing Convex functions in your app's internal API.
+ *
+ * Usage:
+ * ```js
+ * const myFunctionReference = internal.myModule.myFunction;
+ * ```
+ */
 export declare const internal: FilterApi<
   typeof fullApi,
   FunctionReference<any, "internal">
