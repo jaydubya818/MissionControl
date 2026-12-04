@@ -252,6 +252,36 @@ Update 2026-12-04 (attempt 5):
   for both Factory versions (and `activate` the verification version) or routing
   reports EXHAUSTED and verification dispatch fails. This should be automated.
 
+Update 2026-12-04 (attempts 6-7):
+
+- Revision 7 was approved and attempt 6 dispatched under the owner's standing
+  authorization for factory-discovered corrective revisions (within the $4
+  budget and original requirements). The 24h GitHub verification and Factory
+  readiness renewal is now automated: `convex/factoryRenewal.ts` plus a 6-hourly
+  cron, inert unless `MC_QUALIFICATION_RENEWAL_REPOSITORY_ID` and
+  `MC_QUALIFICATION_RENEWAL_VERSION_IDS` are set (qualification deployment only).
+  It re-records evidence; it never activates, approves or dispatches.
+- Attempt 6 FAILED at candidate persistence ("Pre-publication candidate
+  authority differs from its frozen WorkOrder"): an operator applied revision 8
+  (accessible-interface constraints and a 500-character title limit from the
+  frozen acceptance contract) mid-run, so the run's frozen revision 7 no longer
+  matched. Revising a WorkOrder while an attempt runs invalidates that attempt.
+- Revision 8 resolves a conflict between REQ-001's 1-200 character wording and
+  the frozen contract's 500-character limit in favor of the contract. REQ-001
+  text still says 200; it should be reconciled at acceptance.
+- Attempt 7 (revision 8, candidate 16ed890) was NOT_VERIFIED. All four
+  verification commands are the candidate's own `npm run test:browser`. It used
+  a fixed browser profile (`/private/tmp/mc-todo-browser-profile`), so state from
+  the candidate's own run leaked into verification and the empty-state assertion
+  failed; its 320px assertion also matched double-encoded eval output and failed
+  on a clean profile. Revision 9 requires a hermetic, repeatable browser test.
+- Dispatch of attempt 8 is refused with `corrective-iteration-limit`:
+  `requestCorrectiveWork` increments `correctiveIterations` to 3 of 3, but
+  dispatch requires `correctiveIterations < maxCorrectiveIterations`, so the
+  third corrective iteration can never dispatch (effective cap is 2). Raising the
+  Mission cap or fixing the comparison is a governance change that needs the
+  owner's explicit decision.
+
 Findings worth keeping:
 
 - Verification needs an ACTIVE `VERIFICATION` Factory for the repository.
