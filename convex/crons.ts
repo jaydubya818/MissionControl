@@ -109,4 +109,13 @@ crons.interval(
   internal.alertRules.evaluateRules
 );
 
+// Renews the 24h GitHub installation verification and Factory readiness
+// assessments for the repository named in MC_QUALIFICATION_RENEWAL_*; a no-op
+// when those env vars are unset.
+crons.interval(
+  "renew qualification factory readiness",
+  { hours: 6 },
+  internal.factoryRenewal.renewQualificationReadiness
+);
+
 export default crons;
