@@ -234,6 +234,24 @@ Update 2026-12-04:
   Worker and service restarts did not require re-authentication either. Still
   untested: redeploy and the 90-day expiry.
 
+Update 2026-12-04 (attempt 5):
+
+- Attempt 5 (`z57sq46s…`, revision 6) produced candidate `c702598` with relative
+  asset paths, a `.gitignore` and its own browser script. Independent
+  verification again ran to a verdict (**NOT_VERIFIED**). Reproduced root cause:
+  `dist/index.html` uses `<script type="module">`; Chrome blocks module scripts
+  from `file://`, so the app stays at "Loading your tasks…" when opened by
+  double-click (it renders correctly over http). The candidate's own
+  `npm run test:browser` fails on this, and the factory caught it.
+- Revision 7 (classic non-module build; browser test must load over `file://`)
+  is filed and waits on owner approval. Mission 2 was moved from BLOCKED back to
+  READY with `missions:requestCorrectiveWork` (corrective iteration 1).
+- Recurring blocker: the GitHub App installation verification and each Factory
+  readiness assessment expire after 24 hours. After any idle gap, run
+  `githubAppConnections:verifyInstallation` then `factory/configuration:assessReadiness`
+  for both Factory versions (and `activate` the verification version) or routing
+  reports EXHAUSTED and verification dispatch fails. This should be automated.
+
 Findings worth keeping:
 
 - Verification needs an ACTIVE `VERIFICATION` Factory for the repository.
