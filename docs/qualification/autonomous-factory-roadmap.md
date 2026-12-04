@@ -217,6 +217,23 @@ lines, <= 14 files, $4 cap, plan estimate $5). Convex `adept-goldfish-756`.
 | Cancellation side effect | `workflowRuns:requestCancellation` on the paused candidate also moved the WorkOrder to CANCELED; recovered with `reopenWorkOrder`, which revokes all approvals, so a new HUMAN_REVIEW decision is needed before re-dispatch |
 | Attempt 4 | dispatched 2026-12-02 under revision 3, then made stale when the owner applied revision 4 (allow dependency changes: the change budget had forbidden the required `package.json`); canceled before the worker started it. WO-001 is reopened and waits on the owner's HUMAN_REVIEW approval of revision 4, then a fresh dispatch |
 
+Update 2026-12-04:
+
+- Attempt 4 (`z57y8n0t…`, revision 4) produced a candidate with a `.gitignore`
+  and 3/3 passing unit tests; independent verification ran to a verdict
+  (**NOT_VERIFIED**): the verifier environment lacked the Playwright browser
+  revision (fixed by the sibling session in 68c2450: clean tool PATH, shared
+  browsers), and then verification proved the built app cannot run
+  (`dist/index.html` loads `/src/main.js` by absolute path).
+- Revision 5 (pin browser to system Chrome) was superseded by owner-applied
+  revision 6 (relative asset paths; candidate must pass its own browser test
+  before commit). WO-001 waits at AWAITING_APPROVAL for the HUMAN_REVIEW
+  approval of revision 6; no attempt is running.
+- P0 persistence evidence: the owner Clerk session on the stable alias was still
+  signed in after about 46 hours and a lost browser tab group, with no prompt.
+  Worker and service restarts did not require re-authentication either. Still
+  untested: redeploy and the 90-day expiry.
+
 Findings worth keeping:
 
 - Verification needs an ACTIVE `VERIFICATION` Factory for the repository.
