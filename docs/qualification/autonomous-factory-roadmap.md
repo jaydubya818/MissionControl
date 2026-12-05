@@ -329,3 +329,39 @@ Findings worth keeping:
 Scorecard: independent verification runs end to end and fails closed; no
 candidate has been verified, delivered or accepted. Overall qualification:
 **not successful**. Publication, merge and acceptance remain human gates.
+
+## Session 4: first VERIFIED candidate, acceptance amendment and follow-ups (2026-12-05)
+
+- Candidate `19c1a95ace3a29873eee4842691df3a0cb276f2a` (attempt `z57s03py…`,
+  verification run `xs7rwer6…`): all 7 checks PASS, ASSERT-001..004 EVIDENCED,
+  HUMAN_REVIEW pending. Nothing below changes that candidate or its evidence.
+- Owner decision (chat, 2026-12-05 07:24 PT): the approved requirement is titles of
+  1-500 characters. Stale 1-200 text remains in three WorkOrder fields (WO-001):
+  `acceptanceCriteria[0]` (ASSERT-001 boundary cases `0, 1, 200, 201, whitespace`),
+  `constraints[8]` (`1 through 200 characters inclusive ... over-200 input`) and
+  `requirements[3]` (REQ-001, `1-200 characters`). The Mission spec revision also
+  carries REQ-001 at 200 and needs its own spec/plan lineage change.
+- Governed path: a WorkOrder revision (`requestWorkOrderRevision`). Any change to
+  criteria, requirements or constraints is materiality BOTH, so the revision is
+  `PENDING_APPROVAL`; applying it stales WorkOrder-scope receipts and the impacted
+  criteria receipts. The exact unchanged SHA would then need same-SHA
+  re-attestation (no executor replay) and a fresh HUMAN_REVIEW. The patch is
+  prepared (three text-only replacements, six changed lines) but **not submitted**.
+- **Blocker (2026-12-05):** Convex returned "You have exceeded the free plan limits,
+  so your deployments have been disabled" for function execution on
+  `adept-goldfish-756`; this also leaves the hosted UI on "waiting for the backend".
+  Revisions, approvals and dispatch cannot run until the owner restores the
+  deployment (plan upgrade is a paid decision). The orchestration HTTP API is
+  separately fail-closed in production (`503` without `ORCHESTRATION_API_TOKEN`),
+  which was left unchanged.
+- Follow-up work (governed, not yet filed): **corrective-iteration off-by-one.**
+  `requestCorrectiveWork` increments `correctiveIterations`, but
+  `missionIterationAuthorized` (`convex/lib/missionGovernance.ts`) requires
+  `correctiveIterations < max`, so the final allowed iteration is never
+  dispatchable. Required behavior: with `max = N`, iteration N must dispatch and
+  N + 1 must be refused with `corrective-iteration-limit`. Acceptance: tests at
+  `max-1`, `max` and `max+1`; the cap-raise workaround
+  (`raiseCorrectiveIterationCap`) stays audited and unchanged.
+- Mission `ms7g9h8h…` (read-only inspection): created by the signed-in owner through
+  the UI on 2026-12-04 12:34 PST as a corrective follow-up to `ms7xnvcg…`; plan r1
+  approved 13:14; 2 READY WorkOrders, 0 runs. Not modified.
