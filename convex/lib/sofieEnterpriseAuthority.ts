@@ -5,7 +5,7 @@ import { COMPANY_PERMISSIONS, roleGrantsPermission, getOperatorRoles } from './c
 import { canonicalServiceCommand, validateServiceCommandEnvelope, type ServiceCommandEnvelope } from './serviceCommandAuth';
 import { enterpriseDigest, SOFIE_APPLICATION, validateEnterpriseRequest } from '../../packages/shared/src/sofieEnterprise';
 import { sha256Hex } from '../../packages/shared/src/canonicalDigest';
-import { preEnrollmentConnectionOwner } from './sofieConfirmation';
+import { confirmationInstallation, installationOwnedBy, preEnrollmentConnectionOwner } from './sofieConfirmation';
 const denied = (): never => { throw Error('ENTERPRISE_ACCESS_DENIED'); };
 export async function readiness(ctx: MutationCtx, projectId: Id<'projects'>) {
   const project = await ctx.db.get(projectId);
@@ -30,7 +30,16 @@ export async function currentConnection(ctx: MutationCtx, id: Id<'enterpriseAppC
   if (connection.installedEnrollment !== undefined) {
     await installedEnrollment(ctx, connection); installedServiceSecret(connection._id,connection.keyId);
   }
-  else if (!preEnrollmentConnectionOwner(connection.ownerId, connection.keyId)) return denied();
+  else {
+    // Pre-enrollment: the application owner (legacy) or an enrolled installation owner bound to its own workspace and approved repository.
+    const installationId = installationOwnedBy(connection.ownerId);
+    let repositoryId = null;
+    if (installationId) { try { repositoryId = ctx.db.normalizeId('workspaceRepositories', confirmationInstallation(installationId).repositoryId); } catch { repositoryId = null; } }
+    const [preOwner, preProject, repository] = await Promise.all([ctx.db.get(connection.ownerId), ctx.db.get(connection.projectId), repositoryId ? ctx.db.get(repositoryId) : null]);
+    if (!preEnrollmentConnectionOwner({ ownerId: connection.ownerId, keyId: connection.keyId, ownerAuthId: preOwner?.authId ?? null,
+      project: preProject ? { _id: preProject._id, metadata: preProject.metadata ?? null } : null,
+      repository: repository ? { _id: repository._id, projectId: repository.projectId ?? null, repository: repository.repository ?? null } : null })) return denied();
+  }
   const project = await readiness(ctx, connection.projectId);
   const [owner, member, team] = await Promise.all([ctx.db.get(connection.ownerId), ctx.db.get(connection.ownerMemberId), ctx.db.get(connection.owningTeamId)]);
   const membership = await ctx.db.query('teamMemberships').withIndex('by_team_member', q => q.eq('teamId', connection.owningTeamId).eq('memberId', connection.ownerMemberId)).first();
