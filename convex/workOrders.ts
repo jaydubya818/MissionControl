@@ -4013,7 +4013,11 @@ export const readiness = query({
       workOrder.missionId ? ctx.db.get(workOrder.missionId) : null,
       workOrder.missionPlanId ? ctx.db.get(workOrder.missionPlanId) : null,
       workOrder.workflowId ? ctx.db.query("workflows").withIndex("by_workflow_id", (q) => q.eq("workflowId", workOrder.workflowId!)).first() : null,
-      ctx.db.query("workflowRuns").withIndex("by_work_order", (q) => q.eq("workOrderId", workOrder._id)).collect(),
+      // Readiness only needs to know whether an active run exists. Reading every full run document (workflow,
+      // profile and manifest snapshots) cost ~1.7 MB per evaluation and re-ran on every lease heartbeat (#262).
+      Promise.all(ACTIVE_RUN_STATUSES.map((status) => ctx.db.query("workflowRuns")
+        .withIndex("by_work_order_status", (q) => q.eq("workOrderId", workOrder._id).eq("status", status))
+        .first())).then((rows) => rows.filter((row) => row !== null)),
       ctx.db.query("approvalDecisions").withIndex("by_work_order", (q) => q.eq("workOrderId", workOrder._id)).collect(),
     ]);
     const revision = workOrder.currentRevisionNumber ?? 1;

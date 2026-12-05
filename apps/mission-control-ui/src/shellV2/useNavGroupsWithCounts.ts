@@ -1,5 +1,6 @@
 import { PENDING_APPROVALS_LIMIT } from "../lib/approvalCount";
 import { useQuery } from "convex/react";
+import { useGatedQuery } from "../hooks/useGatedQuery";
 import { api } from "../../../../convex/_generated/api";
 import type { Id } from "../../../../convex/_generated/dataModel";
 import type { NavGroup } from "./navConfig";
@@ -14,7 +15,7 @@ export function useNavGroupsWithCounts(
     api.analytics.schematicOverview,
     projectId ? { projectId } : "skip"
   );
-  const tasks = useQuery(
+  const tasks = useGatedQuery(
     api.tasks.listAll,
     projectId ? { projectId } : "skip"
   );
