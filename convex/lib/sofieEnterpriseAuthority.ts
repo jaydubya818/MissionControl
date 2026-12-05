@@ -5,6 +5,7 @@ import { COMPANY_PERMISSIONS, roleGrantsPermission, getOperatorRoles } from './c
 import { canonicalServiceCommand, validateServiceCommandEnvelope, type ServiceCommandEnvelope } from './serviceCommandAuth';
 import { enterpriseDigest, SOFIE_APPLICATION, validateEnterpriseRequest } from '../../packages/shared/src/sofieEnterprise';
 import { sha256Hex } from '../../packages/shared/src/canonicalDigest';
+import { preEnrollmentConnectionOwner } from './sofieConfirmation';
 const denied = (): never => { throw Error('ENTERPRISE_ACCESS_DENIED'); };
 export async function readiness(ctx: MutationCtx, projectId: Id<'projects'>) {
   const project = await ctx.db.get(projectId);
@@ -29,7 +30,7 @@ export async function currentConnection(ctx: MutationCtx, id: Id<'enterpriseAppC
   if (connection.installedEnrollment !== undefined) {
     await installedEnrollment(ctx, connection); installedServiceSecret(connection._id,connection.keyId);
   }
-  else if (connection.ownerId !== process.env.MC_SOFIE_APPLICATION_OWNER_ID || connection.keyId !== process.env.MC_SOFIE_APPLICATION_KEY_ID) return denied();
+  else if (!preEnrollmentConnectionOwner(connection.ownerId, connection.keyId)) return denied();
   const project = await readiness(ctx, connection.projectId);
   const [owner, member, team] = await Promise.all([ctx.db.get(connection.ownerId), ctx.db.get(connection.ownerMemberId), ctx.db.get(connection.owningTeamId)]);
   const membership = await ctx.db.query('teamMemberships').withIndex('by_team_member', q => q.eq('teamId', connection.owningTeamId).eq('memberId', connection.ownerMemberId)).first();

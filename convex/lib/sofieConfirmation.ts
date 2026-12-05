@@ -158,6 +158,17 @@ export function connectionLifetimeCap(kind: SofieConnectionKind | undefined, mis
   }
   return null;
 }
+/**
+ * Before an operator enrollment is installed, a Sofie connection may be owned by the Sofie application owner or by the MissionControl
+ * owner of an enrolled confirmation installation (MC_SOFIE_CONFIRMATION_INSTALLATIONS is host-owned configuration). The Sofie application
+ * key id is required either way. Without this, `connect` could only ever succeed for the single application owner, so a second
+ * installation's owner (e.g. a tester workspace) could never open its own connection. Membership, team and role checks still apply.
+ */
+export function preEnrollmentConnectionOwner(ownerId: string, keyId: string, env: Record<string, string | undefined> = process.env): boolean {
+  if (!env.MC_SOFIE_APPLICATION_KEY_ID || keyId !== env.MC_SOFIE_APPLICATION_KEY_ID) return false;
+  if (env.MC_SOFIE_APPLICATION_OWNER_ID && ownerId === env.MC_SOFIE_APPLICATION_OWNER_ID) return true;
+  return connectionLifetimeCap('PRIVATE_BETA_SOFIE', ownerId, env.MC_SOFIE_CONFIRMATION_INSTALLATIONS) !== null;
+}
 /** The narrowly scoped server credential: per installation, usable only for the two confirmation submissions. */
 export function submitterSecret(installationId: string, raw: string | undefined = process.env.MC_SOFIE_CONFIRMATION_SUBMITTER_SECRETS): string {
   let all: any; try { all = JSON.parse(raw ?? 'null'); } catch { return refuse('SUBMITTER_CONFIG'); }
