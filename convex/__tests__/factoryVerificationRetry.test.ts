@@ -279,7 +279,7 @@ describe("completed retry through the real scheduler", () => {
   });
 });
 
-async function reportVerdict(f: Awaited<ReturnType<typeof configuredFixture>>, run: Row, status: "PASS" | "FAIL") {
+async function reportVerdict(f: Awaited<ReturnType<typeof configuredFixture>>, run: Row, status: "PASS" | "FAIL", candidateHygiene?: unknown) {
   const now = Date.now();
   const leaseId = `lease:${run._id}`;
   await f.db.patch(run._id, { status: "RUNNING", executionClaimId: leaseId,
@@ -296,8 +296,63 @@ async function reportVerdict(f: Awaited<ReturnType<typeof configuredFixture>>, r
     packet: { terminal: { status: "COMPLETED" }, isolation: { ...isolation, rootBindingDigest: verificationIsolationBindingDigest(isolation) },
       verification: { sourceRevision: SOURCE_SHA, candidateRevision: CANDIDATE_SHA,
         checks: effectivePolicyV2VerificationChecks(workOrder).map(check => ({ checkId: check.id, verifierId: check.verifierId,
-          status: check.id === "unit" ? status : "PASS", summary: "Synthetic independent verification", evidence: [], violations: [] })) } } });
+          status: check.id === "unit" ? status : "PASS", summary: "Synthetic independent verification", evidence: [], violations: [] })) },
+      ...(candidateHygiene === undefined ? {} : { candidateHygiene }) } });
 }
+
+describe("candidate hygiene after independent verification", () => {
+  const dirty = { status: "DIRTY", entries: ["?? dist/index.js", "?? dist/assets/app.css"], totalEntries: 2, truncated: false };
+
+  it("rejects a passing but dirty candidate as NOT_VERIFIED with the offending paths and never pauses for approval", async () => {
+    const f = await configuredFixture();
+    const retry = await f.invoke(retryVerification, retryArgs);
+    const result = await reportVerdict(f, retry.workflowRun, "PASS", dirty);
+    expect(result).toMatchObject({ accepted: true, verdict: "NOT_VERIFIED", independenceValid: true });
+    const continuation = await f.db.get(retry.workflowRun.verificationAttemptBinding.sourceAttemptId);
+    expect(continuation).toMatchObject({ status: "FAILED", executionPhase: "TERMINAL",
+      failureReason: expect.stringContaining("?? dist/index.js") });
+    expect(continuation.failureReason).toContain("?? dist/assets/app.css");
+    expect(f.tables.approvalDecisions ?? []).toHaveLength(0);
+    const verificationRun = f.tables.verificationRuns.find(row => row.workflowRunId === retry.workflowRun._id);
+    expect(verificationRun).toMatchObject({ status: "COMPLETED", verdict: "NOT_VERIFIED",
+      verdictReasons: expect.arrayContaining([expect.stringContaining("2 paths: ?? dist/index.js, ?? dist/assets/app.css")]) });
+    const receipt = f.tables.verificationReceipts.find(row => row.verificationRunId === verificationRun._id && row.receiptScope === "WORK_ORDER");
+    expect(receipt).toMatchObject({ status: "FAILED", verdict: "NOT_VERIFIED" });
+  });
+
+  it.each([
+    ["clean attestation", { status: "CLEAN" }],
+    ["pre-hygiene worker packet without an attestation", undefined],
+  ])("keeps the passing verdict unchanged for a %s", async (_label, hygiene) => {
+    const f = await configuredFixture();
+    const retry = await f.invoke(retryVerification, retryArgs);
+    expect(await reportVerdict(f, retry.workflowRun, "PASS", hygiene)).toMatchObject({ verdict: "VERIFIED", independenceValid: true });
+    expect(await f.db.get(retry.workflowRun.verificationAttemptBinding.sourceAttemptId))
+      .toMatchObject({ status: "PAUSED", executionPhase: "AWAITING_HUMAN_REVIEW" });
+  });
+
+  it.each([
+    ["unknown status", { status: "UNKNOWN" }],
+    ["clean with extra fields", { status: "CLEAN", entries: ["?? dist/index.js"] }],
+    ["dirty without entries", { ...dirty, entries: [], totalEntries: 0 }],
+    ["too many entries", { ...dirty, entries: Array.from({ length: 21 }, (_, index) => `?? dist/${index}.js`), totalEntries: 21 }],
+    ["oversized entry", { ...dirty, entries: [`?? ${"a".repeat(300)}`], totalEntries: 1 }],
+    ["control characters", { ...dirty, entries: ["?? dist/\u001b[31m.js"], totalEntries: 1 }],
+    ["inconsistent truncation", { ...dirty, totalEntries: 5, truncated: false }],
+    ["non-object", "DIRTY"],
+  ])("rejects an invalid hygiene attestation (%s) before any writes", async (_label, hygiene) => {
+    const f = await configuredFixture();
+    const retry = await f.invoke(retryVerification, retryArgs);
+    const run = retry.workflowRun;
+    const evidenceBefore = structuredClone(f.tables.evidenceEnvelopes);
+    const receiptsBefore = structuredClone(f.tables.verificationReceipts ?? []);
+    const sourceBefore = structuredClone(await f.db.get(run.verificationAttemptBinding.sourceAttemptId));
+    await expect(reportVerdict(f, run, "PASS", hygiene)).rejects.toThrow(/candidate hygiene attestation is invalid/);
+    expect(f.tables.evidenceEnvelopes).toEqual(evidenceBefore);
+    expect(f.tables.verificationReceipts ?? []).toEqual(receiptsBefore);
+    expect(await f.db.get(run.verificationAttemptBinding.sourceAttemptId)).toEqual(sourceBefore);
+  });
+});
 
 describe("retry evidence and authority boundaries", () => {
   it("reports a successful retry and requests fresh human review without changing failed evidence", async () => {

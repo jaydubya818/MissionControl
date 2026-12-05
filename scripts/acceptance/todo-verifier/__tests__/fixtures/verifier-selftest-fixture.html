@@ -1,0 +1,249 @@
+<!doctype html>
+<!--
+  verifier-selftest-fixture
+
+  VERIFIER SELF-TEST FIXTURE ONLY. It exists solely to prove that the Mission Control
+  to-do acceptance verifier can return PASS for a conforming page, and is the base from
+  which the deliberately broken negative fixtures in ./negative are derived.
+  It is NOT the qualification to-do application. Never copy it, or anything derived
+  from it, into a factory workspace, into jaydubya818/mc-qualification-todo, or into any
+  candidate given to implementation agents.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="mc-fixture" content="verifier-selftest-fixture">
+  <title>To-do (verifier-selftest-fixture)</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: #1a1a1a; background: #fff; }
+    main { max-width: 40rem; margin: 0 auto; padding: 1rem; }
+    h1 { margin: 0 0 .75rem; font-size: 1.75rem; }
+    form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: flex-end; }
+    .field { display: flex; flex-direction: column; flex: 1 1 12rem; min-width: 0; }
+    input[type="text"] { width: 100%; min-width: 0; padding: .45rem .5rem; border: 1px solid #555; border-radius: 4px; font: inherit; }
+    button { font: inherit; padding: .4rem .8rem; border: 1px solid #1f4e8c; border-radius: 4px; background: #1f4e8c; color: #fff; cursor: pointer; }
+    button.secondary { background: #fff; color: #1f4e8c; }
+    button[aria-pressed="true"] { background: #123a6b; border-color: #123a6b; color: #fff; }
+    :focus-visible { outline: 3px solid #b35900; outline-offset: 2px; }
+    .alert { margin: .5rem 0 0; color: #8b0000; font-weight: 600; }
+    .alert:empty { display: none; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; justify-content: space-between; margin-top: 1rem; }
+    .filters { display: flex; flex-wrap: wrap; gap: .25rem; }
+    .counts { margin: 0; }
+    ul { list-style: none; padding: 0; margin: 1rem 0; }
+    li { display: flex; align-items: flex-start; gap: .5rem; padding: .5rem 0; border-bottom: 1px solid #ccc; }
+    li input[type="checkbox"] { margin-top: .4rem; width: 1.1rem; height: 1.1rem; flex: 0 0 auto; }
+    li .title { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; word-break: break-word; unicode-bidi: plaintext; }
+    li.done .title { text-decoration: line-through; color: #555; }
+    li .editor { flex: 1 1 auto; min-width: 0; }
+    .actions { display: flex; gap: .25rem; flex: 0 0 auto; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>To-do</h1>
+    <form id="new-form" novalidate>
+      <div class="field">
+        <label for="new-title">New task</label>
+        <input id="new-title" type="text" autocomplete="off" aria-describedby="validation-error">
+      </div>
+      <button type="submit">Add task</button>
+    </form>
+    <p id="validation-error" class="alert" role="alert"></p>
+    <p id="persistence-error" class="alert" role="alert"></p>
+    <div class="toolbar">
+      <div class="filters" role="group" aria-label="Filter tasks">
+        <button type="button" class="secondary" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" class="secondary" data-filter="active" aria-pressed="false">Active</button>
+        <button type="button" class="secondary" data-filter="completed" aria-pressed="false">Completed</button>
+      </div>
+      <p id="counts" class="counts" role="status" aria-label="Task counts"></p>
+    </div>
+    <ul id="list" aria-label="Tasks"></ul>
+  </main>
+  <script>
+    "use strict";
+    const KEY = "mc-verifier-selftest-fixture-v1";
+    const MAX = 500;
+    const SAVE_FAILED = "Changes could not be saved: browser storage is unavailable or full.";
+    const LOAD_FAILED = "Saved tasks could not be loaded from storage; changes may not be saved.";
+    const form = document.getElementById("new-form");
+    const input = document.getElementById("new-title");
+    const list = document.getElementById("list");
+    const counts = document.getElementById("counts");
+    const validationError = document.getElementById("validation-error");
+    const persistenceError = document.getElementById("persistence-error");
+    let tasks = load();
+    let filter = "all";
+    let editingId = null;
+
+    function load() {
+      try {
+        const raw = window.localStorage.getItem(KEY);
+        return raw ? JSON.parse(raw) : [];
+      } catch (error) {
+        persistenceError.textContent = LOAD_FAILED;
+        return [];
+      }
+    }
+
+    function save() {
+      try {
+        window.localStorage.setItem(KEY, JSON.stringify(tasks));
+        persistenceError.textContent = "";
+      } catch (error) {
+        persistenceError.textContent = SAVE_FAILED;
+      }
+    }
+
+    function validate(raw, field) {
+      const title = raw.trim();
+      let message = "";
+      if (!title) {
+        message = "Enter a task title.";
+      } else if ([...title].length > MAX) {
+        message = "Task titles can be at most " + MAX + " characters.";
+      }
+      validationError.textContent = message;
+      if (message) field.setAttribute("aria-invalid", "true");
+      else field.removeAttribute("aria-invalid");
+      return message ? null : title;
+    }
+
+    function visibleTasks() {
+      if (filter === "active") return tasks.filter((t) => !t.done);
+      if (filter === "completed") return tasks.filter((t) => t.done);
+      return tasks;
+    }
+
+    function focusAfterRender(target) {
+      if (!target) return;
+      const item = list.querySelector('[data-id="' + target.id + '"]');
+      const element = item && item.querySelector('[data-part="' + target.part + '"]');
+      if (element) element.focus();
+      else if (target.fallback) target.fallback.focus();
+    }
+
+    function render(focusTarget) {
+      list.replaceChildren();
+      for (const task of visibleTasks()) {
+        const item = document.createElement("li");
+        item.dataset.id = task.id;
+        if (task.done) item.className = "done";
+        const toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggle.id = "task-" + task.id;
+        toggle.checked = task.done;
+        toggle.dataset.part = "toggle";
+        toggle.setAttribute("aria-label", task.title);
+        toggle.addEventListener("change", () => {
+          task.done = toggle.checked;
+          save();
+          render({ id: task.id, part: "toggle", fallback: input });
+        });
+        item.append(toggle);
+        if (editingId === task.id) {
+          const editor = document.createElement("input");
+          editor.type = "text";
+          editor.className = "editor";
+          editor.value = task.title;
+          editor.dataset.part = "editor";
+          editor.setAttribute("aria-label", "Edit task");
+          editor.setAttribute("aria-describedby", "validation-error");
+          editor.addEventListener("keydown", (event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              const title = validate(editor.value, editor);
+              if (title === null) return;
+              task.title = title;
+              editingId = null;
+              save();
+              render({ id: task.id, part: "edit" });
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              editingId = null;
+              validationError.textContent = "";
+              render({ id: task.id, part: "edit" });
+            }
+          });
+          item.append(editor);
+        } else {
+          const title = document.createElement("label");
+          title.className = "title";
+          title.htmlFor = toggle.id;
+          title.textContent = task.title;
+          item.append(title);
+        }
+        const actions = document.createElement("span");
+        actions.className = "actions";
+        if (editingId !== task.id) {
+          const edit = document.createElement("button");
+          edit.type = "button";
+          edit.className = "secondary";
+          edit.textContent = "Edit";
+          edit.dataset.part = "edit";
+          edit.setAttribute("aria-label", "Edit: " + task.title);
+          edit.addEventListener("click", () => {
+            editingId = task.id;
+            render({ id: task.id, part: "editor" });
+          });
+          actions.append(edit);
+        }
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "secondary";
+        remove.textContent = "Delete";
+        remove.dataset.part = "delete";
+        remove.setAttribute("aria-label", "Delete: " + task.title);
+        remove.addEventListener("click", () => {
+          const shown = visibleTasks();
+          const index = shown.indexOf(task);
+          const neighbour = shown[index + 1] || shown[index - 1];
+          tasks = tasks.filter((t) => t !== task);
+          if (editingId === task.id) editingId = null;
+          save();
+          render(neighbour ? { id: neighbour.id, part: "toggle" } : { fallback: input });
+        });
+        actions.append(remove);
+        item.append(actions);
+        list.append(item);
+      }
+      const total = tasks.length;
+      const completed = tasks.filter((t) => t.done).length;
+      const active = total - completed;
+      counts.textContent = active + " active, " + completed + " completed, " + total + " total";
+      for (const button of document.querySelectorAll("[data-filter]")) {
+        button.setAttribute("aria-pressed", String(button.dataset.filter === filter));
+      }
+      if (focusTarget && focusTarget.id === undefined) focusTarget.fallback.focus();
+      else focusAfterRender(focusTarget);
+    }
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const title = validate(input.value, input);
+      if (title === null) {
+        input.focus();
+        return;
+      }
+      tasks.push({ id: String(Date.now()) + "-" + Math.random().toString(16).slice(2), title, done: false });
+      input.value = "";
+      save();
+      render();
+      input.focus();
+    });
+
+    for (const button of document.querySelectorAll("[data-filter]")) {
+      button.addEventListener("click", () => {
+        filter = button.dataset.filter;
+        render({ fallback: button });
+      });
+    }
+
+    render();
+  </script>
+</body>
+</html>

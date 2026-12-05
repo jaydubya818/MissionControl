@@ -881,7 +881,10 @@ function compileFactoryPrompt(
   const criteria = input.workOrder.acceptanceCriteria
     .map((criterion) => `- [${criterion.id}] ${criterion.title}${criterion.description ? `: ${criterion.description}` : ""}`)
     .join("\n");
-  const constraints = (input.workOrder.constraints ?? []).map((item) => `- ${item}`).join("\n") || "- None recorded";
+  const constraints = [...new Set([
+    ...(input.workOrder.constraints ?? []),
+    ...(input.workOrder.positiveConstraints ?? []),
+  ])].map((item) => `- ${item}`).join("\n") || "- None recorded";
   const negativeConstraints = (input.workOrder.negativeConstraints ?? [])
     .map((item: any) => `- [${item.id}] ${item.description}`)
     .join("\n") || "- None recorded";

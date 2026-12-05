@@ -14,7 +14,7 @@ import {
   assertLocalSandboxScope,
 } from "../lib/localQualificationSandbox";
 import { v } from "convex/values";
-import { mutation, query } from "../_generated/server";
+import { internalMutation, mutation, query } from "../_generated/server";
 import type { QueryCtx, MutationCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { FACTORY_PERMISSIONS, requireWorkspacePermission } from "../lib/companyAccess";
@@ -1178,6 +1178,17 @@ export const assessReadiness = mutation({
     if (!version) throw new Error("Factory version not found.");
     const access = await requireWorkspacePermission(ctx, version.projectId, FACTORY_PERMISSIONS.MANAGE_AUTOMATION);
     return await recordFactoryReadiness(ctx, version, access.actorId);
+  },
+});
+
+// Scheduled renewal of the 24-hour readiness assessment. Records the same
+// assessment a human would; it never activates a version or changes policy.
+export const renewReadiness = internalMutation({
+  args: { factoryDefinitionVersionId: v.id("factoryDefinitionVersions") },
+  handler: async (ctx, args) => {
+    const version = await ctx.db.get(args.factoryDefinitionVersionId);
+    if (!version) throw new Error("Factory version not found.");
+    return await recordFactoryReadiness(ctx, version, "system:readiness-renewal");
   },
 });
 

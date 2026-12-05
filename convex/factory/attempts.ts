@@ -19,8 +19,10 @@ import {
   factoryAttemptRequiresReplacementOnClaim,
   factoryAttemptSourceBindingMatches,
   factoryExecutorIdentity,
+  factoryLeaseHasExecutionEvidence,
   factoryLeaseMatchesCurrentRegistration,
   frozenFactorySourceRevision,
+  isOwnActiveLeaseRetry,
   lostFactoryAttemptFailure,
   renewAttemptLease,
   validateFactoryPullRequestLineage,
@@ -57,6 +59,7 @@ import { deriveVerificationIndependence } from "@mission-control/workflow-engine
 import { requireRepositoryDispatchAdmission } from "./incidentControls";
 import { evaluateVerificationDecision } from "@mission-control/workflow-engine/verification-decision";
 import {
+  candidateHygieneDefects,
   compilePolicyV2VerificationPlan,
   effectivePolicyV2VerificationChecks,
   normalizePolicyV2VerificationResults,
@@ -710,6 +713,32 @@ export const claimInternal = internalMutation({
       }
     }
     if (!workOrder || workOrder.currentExecutionRunId !== run._id || workOrder.currentRevisionNumber !== run.workOrderRevisionNumber) {
+      if (workOrder && run.status === "PENDING" && !run.lease) {
+        // A never-claimed Attempt bound to a superseded Work Order revision can never run:
+        // retire it terminally instead of failing every worker poll forever.
+        const supersededReason = "Factory attempt was superseded by a newer Work Order revision before it was claimed.";
+        await ctx.db.patch(run._id, {
+          status: "CANCELED",
+          completedAt: now,
+          failureReason: supersededReason,
+          lease: undefined,
+          executionPhase: "TERMINAL",
+          steps: reconcileTerminalWorkflowSteps(run.steps, "CANCELED", supersededReason, now),
+        });
+        await insertEvent(ctx, run, {
+          idempotencyKey: `attempt-superseded:${run.runId}`,
+          eventType: "RUN_CANCELED",
+          workflowStep: "claim",
+          actor: `service:${args.ownerId}`,
+          status: "CANCELED",
+          startedAt: run.startedAt,
+          endedAt: now,
+          errorSummary: supersededReason,
+          commandSummary: supersededReason,
+        });
+        await finishAttemptTrace(ctx, run, { status: "CANCELED", completedAt: now, failureReason: supersededReason });
+        return { claimed: false as const, reason: "superseded-by-revision", disposition: "CANCELLED" as const };
+      }
       throw new Error("Factory attempt is no longer the current Work Order revision.");
     }
     const repositoryDataClassification = normalizeRepositoryDataClassification(repository.dataClassification);
@@ -753,6 +782,11 @@ export const claimInternal = internalMutation({
       return { claimed: false as const, reason: "lease-id-replay" };
     }
     let worker: { workerId: string; sessionId: string; generation: number } | undefined;
+    // D-5 (owner-approved 2026-11-29): a retried claim for the same live lease,
+    // worker and session may take back that lease only if nothing ran under it.
+    const ownLeaseRetry = isOwnActiveLeaseRetry({ lease: run.lease, leaseId: args.leaseId, ownerId: args.ownerId,
+      workerId: args.workerId, workerSessionId: args.workerSessionId, now });
+    const executionEvidence = ownLeaseRetry ? await factoryLeaseHasExecutionEvidence(ctx, run) : undefined;
     if (host.workerRuntime && !args.workerId && !args.workerSessionId) {
       return { claimed: false as const, reason: "worker-session-identity-required" };
     }
@@ -767,7 +801,8 @@ export const claimInternal = internalMutation({
         .withIndex("by_status", (q) => q.eq("status", "RUNNING"))
         .collect();
       const activeWorkerLeaseCount = countActiveFactoryWorkerLeases({
-        runs: runningAttempts,
+        // The lease being taken back is the same slot, not an additional one.
+        runs: ownLeaseRetry ? runningAttempts.filter((attempt) => attempt._id !== run._id) : runningAttempts,
         workerId: args.workerId,
         now,
       });
@@ -830,8 +865,10 @@ export const claimInternal = internalMutation({
       worker,
       leaseDurationMs: args.leaseDurationMs,
       now,
+      executionEvidence,
     });
     if (!decision.ok) return { claimed: false as const, reason: decision.reason };
+    const resumedOwnLease = "resumed" in decision && decision.resumed === true;
     if (offline) {
       if (run.factoryContinuation) throw new Error("Offline claims cannot carry publication continuations.");
       if (offlineAttemptClaimWindowExpired({
@@ -1014,7 +1051,8 @@ export const claimInternal = internalMutation({
       ? { ...run.factoryContinuation, publicationPermitLeaseId: decision.lease.leaseId }
       : run.factoryContinuation;
     const claimedAt = now;
-    await ctx.db.patch(run._id, {
+    // A resumed own lease changes nothing: the committed claim state is returned as-is.
+    if (!resumedOwnLease) await ctx.db.patch(run._id, {
       status: "RUNNING",
       lease: decision.lease,
       runtimeDisposition: decision.reclaimed ? "RECOVERABLE" : undefined,
@@ -1038,7 +1076,7 @@ export const claimInternal = internalMutation({
       executionBindingDigest: run.executionManifestDigest,
       executorInvocationId: run.executorInvocationId ?? `${run.runId}:${args.leaseId}`,
     });
-    if (run.attemptPurpose === "VERIFICATION") {
+    if (run.attemptPurpose === "VERIFICATION" && !resumedOwnLease) {
       const verificationRun = await ctx.db.query("verificationRuns")
         .withIndex("by_run", (q: any) => q.eq("workflowRunId", run._id))
         .first();
@@ -1069,8 +1107,8 @@ export const claimInternal = internalMutation({
         executionProfile: executionProfileEvidence(run),
       },
     });
-    const trace = await ensureAttemptTrace(ctx, run);
-    await recordTraceObservation(ctx, trace, {
+    // A resumed own lease already recorded this selection; re-upserting it would rewrite history.
+    if (!resumedOwnLease) await recordTraceObservation(ctx, await ensureAttemptTrace(ctx, run), {
       idempotencyKey: `executor-selection:${run.runId}:${args.leaseId}`,
       type: "EVENT",
       name: "Executor selected",
@@ -2197,6 +2235,8 @@ export const reportVerificationInternal = internalMutation({
     if (!packet || !Array.isArray(packet.checks) || !isolation) {
       throw new Error("Completed Verification Attempt requires exact check evidence and an isolation attestation.");
     }
+    // Validated before any write. Offline reports cannot carry it (exact key set above).
+    const candidateDefects = candidateHygieneDefects(args.packet.candidateHygiene);
     if (workOrder.currentRevisionNumber !== sourceAttempt.workOrderRevisionNumber
       || workOrder.currentExecutionRunId !== run._id || !candidateSourceCanBeVerified(sourceAttempt)) {
       throw new Error("Verification result no longer belongs to the current candidate Attempt.");
@@ -2397,6 +2437,7 @@ export const reportVerificationInternal = internalMutation({
       independence: independence as any,
       requireHumanReview: workOrder.verificationContract.requireHumanReview,
       evaluatedAt: now,
+      candidateDefects,
     });
     await ctx.db.patch(verificationRun._id, {
       status: "COMPLETED",

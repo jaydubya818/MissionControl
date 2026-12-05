@@ -53,6 +53,8 @@ export function OperatorControlsModal({
   }, [current]);
 
   async function handleSave() {
+    // The server refuses unscoped (all-workspace) controls outside anonymous demo.
+    if (!projectId) return;
     setSaving(true);
     setError(null);
     try {
@@ -63,7 +65,7 @@ export function OperatorControlsModal({
         throw new Error("Confirm the workspace kill before applying it.");
       }
       await setMode({
-        projectId: projectId ?? undefined,
+        projectId,
         mode,
         reason: reason.trim() || undefined,
         userId: "operator",
@@ -185,11 +187,17 @@ export function OperatorControlsModal({
         </div>
       )}
 
+      {!projectId && (
+        <div style={{ marginTop: 8, color: "var(--muted-foreground)", fontSize: "0.8rem" }}>
+          Select a workspace to change its operator controls.
+        </div>
+      )}
+
       <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
         <button
           type="button"
           onClick={handleSave}
-          disabled={saving}
+          disabled={saving || !projectId}
           style={{
             padding: "8px 12px",
             background: "#1d4ed8",

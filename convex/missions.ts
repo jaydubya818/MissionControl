@@ -1,6 +1,6 @@
 import { requireCapabilityAdmission, capabilityPermitsValidator } from "./lib/capabilityAdmission";
 import { v } from "convex/values";
-import { mutation, query } from "./_generated/server";
+import { internalMutation, mutation, query } from "./_generated/server";
 import type { MutationCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
@@ -362,6 +362,22 @@ async function resolveOperator(ctx: any) {
     actorId: "development:local-operator",
     actorSource: "DEVELOPMENT_FALLBACK" as const,
   };
+}
+
+/**
+ * Narrow single-owner waiver of plan author/approver separation. Applies only
+ * when this deployment names this exact workspace in
+ * MC_SINGLE_OWNER_SELF_APPROVAL_PROJECT_ID and the company has exactly one
+ * active operator, who is the approver. Otherwise separation still applies.
+ */
+async function singleOwnerSelfApprovalApplies(ctx: any, project: Doc<"projects">, actorId: string) {
+  const configured = process.env.MC_SINGLE_OWNER_SELF_APPROVAL_PROJECT_ID?.trim();
+  if (!configured || configured !== String(project._id) || !project.tenantId) return false;
+  const operators = await ctx.db.query("operators")
+    .withIndex("by_tenant", (q: any) => q.eq("tenantId", project.tenantId))
+    .collect();
+  const active = operators.filter((operator: Doc<"operators">) => operator.active);
+  return active.length === 1 && active[0].authId === actorId;
 }
 
 async function loadPlanningRunBinding(
@@ -1204,7 +1220,20 @@ export const approvePlan = mutation({
     }
     const operator = await resolveOperator(ctx);
     if (operator.actorSource === "AUTHENTICATED" && plan.submittedBy === operator.actorId) {
-      throw new Error("A plan author cannot approve the same plan revision");
+      if (!(await singleOwnerSelfApprovalApplies(ctx, project, operator.actorId))) {
+        throw new Error("A plan author cannot approve the same plan revision");
+      }
+      await ctx.db.insert("activities", {
+        tenantId: mission.tenantId,
+        projectId: mission.projectId,
+        actorType: "HUMAN",
+        actorId: operator.actorId,
+        action: "PLAN_SELF_APPROVED_SINGLE_OWNER",
+        description: "Single-owner waiver: the only active operator approved the plan they submitted.",
+        targetType: "MISSION_PLAN",
+        targetId: String(plan._id),
+        metadata: { missionId: mission._id, missionPlanId: plan._id, waiver: "SINGLE_OWNER_SELF_APPROVAL" },
+      });
     }
     const now = Date.now();
     const releaseKey = missionPlanReleaseKey(String(plan._id));
@@ -1524,6 +1553,38 @@ export const requestCorrectiveWork = mutation({
       idempotencyKey: args.idempotencyKey, metadata: { failedAssertionIds, reason: args.reason },
     });
     return { mission: updated, failedAssertionIds, created: true };
+  },
+});
+
+// Operator-only (not callable from clients): raise a Mission's corrective-iteration
+// cap on the owner's explicit decision. Only ever increases the cap, only while the
+// Mission is open, and always leaves an audit event naming the authorization.
+export const raiseCorrectiveIterationCap = internalMutation({
+  args: {
+    missionId: v.id("missions"),
+    maxCorrectiveIterations: v.number(),
+    authorization: v.string(),
+    reason: v.string(),
+    idempotencyKey: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const mission = await ctx.db.get(args.missionId);
+    if (!mission) throw new Error("Mission not found");
+    const duplicate = await ctx.db.query("missionEvents").withIndex("by_idempotency", (q) => q.eq("idempotencyKey", args.idempotencyKey)).first();
+    if (duplicate) return { mission, created: false };
+    if (["DONE", "CANCELED", "SUPERSEDED"].includes(mission.state)) throw new Error(`Mission is ${mission.state}`);
+    if (!Number.isInteger(args.maxCorrectiveIterations) || args.maxCorrectiveIterations <= mission.maxCorrectiveIterations) {
+      throw new Error("The cap can only be raised to a larger whole number");
+    }
+    const previous = mission.maxCorrectiveIterations;
+    await ctx.db.patch(mission._id, { maxCorrectiveIterations: args.maxCorrectiveIterations, updatedAt: Date.now() });
+    const updated = await ctx.db.get(mission._id);
+    if (updated) await logMissionEvent(ctx, {
+      mission: updated, eventType: "CORRECTIVE_ITERATION_CAP_RAISED", actorType: "HUMAN", actorId: "operator",
+      summary: `Corrective-iteration cap raised from ${previous} to ${args.maxCorrectiveIterations} (${args.authorization})`,
+      idempotencyKey: args.idempotencyKey, metadata: { previous, authorization: args.authorization, reason: args.reason },
+    });
+    return { mission: updated, created: true };
   },
 });
 

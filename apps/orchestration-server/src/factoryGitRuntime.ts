@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -156,6 +156,40 @@ export async function installFrozenPnpmDependencies(
     if (storeDirectory === candidateRoot || storeDirectory.startsWith(`${candidateRoot}${path.sep}`)) {
       throw new Error("The offline dependency store must be outside the candidate worktree.");
     }
+    const configuredCli = process.env.MISSION_CONTROL_FACTORY_PNPM_CLI_PATH;
+    let pnpmCli: string | undefined;
+    if (configuredCli) {
+      if (!path.isAbsolute(configuredCli)) throw new Error("MISSION_CONTROL_FACTORY_PNPM_CLI_PATH must be absolute.");
+      const insideCandidate = (file: string) => [path.resolve(worktree), candidateRoot]
+        .some((root) => file === root || file.startsWith(`${root}${path.sep}`));
+      if (insideCandidate(path.resolve(configuredCli))) throw new Error("The host pnpm CLI must be outside the candidate worktree.");
+      pnpmCli = await realpath(configuredCli);
+      if (insideCandidate(pnpmCli)) throw new Error("The host pnpm CLI must be outside the candidate worktree.");
+      if (!(await stat(pnpmCli)).isFile()) throw new Error("MISSION_CONTROL_FACTORY_PNPM_CLI_PATH must resolve to a regular file.");
+      const resolutionPaths = [configuredCli];
+      const inspectedEntries = new Set<string>();
+      let symlinkCount = 0;
+      for (let index = 0; index < resolutionPaths.length; index += 1) {
+        let entryPath = resolutionPaths[index];
+        while (!inspectedEntries.has(entryPath)) {
+          inspectedEntries.add(entryPath);
+          const parent = path.dirname(entryPath);
+          const canonicalParent = await realpath(parent);
+          const canonicalEntry = path.join(canonicalParent, path.basename(entryPath));
+          if (insideCandidate(canonicalEntry)) throw new Error("The host pnpm CLI must be outside the candidate worktree.");
+          if ((await lstat(entryPath)).isSymbolicLink()) {
+            symlinkCount += 1;
+            if (symlinkCount > 40) {
+              throw Object.assign(new Error("The host pnpm CLI contains too many symbolic links."), { code: "ELOOP" });
+            }
+            const target = await readlink(entryPath);
+            resolutionPaths.push(path.isAbsolute(target) ? target : `${canonicalParent}${path.sep}${target}`);
+          }
+          if (parent === entryPath) break;
+          entryPath = parent;
+        }
+      }
+    }
     const installArgs = [
       "install",
       "--frozen-lockfile",
@@ -181,33 +215,39 @@ export async function installFrozenPnpmDependencies(
       NPM_CONFIG_IGNORE_SCRIPTS: "true",
     };
     const executePnpm = options.executePnpm ?? (async (args: string[], executionEnv: NodeJS.ProcessEnv) => {
-      await execFileAsync("pnpm", args, {
+      await execFileAsync(pnpmCli ? process.execPath : "pnpm", pnpmCli ? [pnpmCli, ...args] : args, {
         cwd: worktree,
         env: executionEnv,
         timeout: 300_000,
         maxBuffer: 4 * 1024 * 1024,
       });
     });
-    let offlineDetail = "";
+    let offlineError: unknown;
     if (configuredStore) {
       try {
         await executePnpm(["--offline", ...installArgs], { ...env, COREPACK_ENABLE_NETWORK: "0" });
         return;
-      } catch (offlineError: any) {
-        offlineDetail = `${offlineError?.stderr ?? offlineError?.message ?? ""}`.trim();
+      } catch (error) {
+        offlineError = error;
       }
     }
-    await executePnpm(installArgs, { ...env, COREPACK_ENABLE_NETWORK: "1" }).catch((onlineError: any) => {
-      const detail = `${onlineError?.stderr ?? onlineError?.stdout ?? onlineError?.message ?? ""}`.trim() || offlineDetail;
-      throw new Error(`Factory dependency preparation failed${detail ? `: ${detail.slice(-2_000)}` : "."}`);
+    await executePnpm(installArgs, { ...env, COREPACK_ENABLE_NETWORK: "1" }).catch((onlineError: unknown) => {
+      throw dependencyPreparationFailure(onlineError, offlineError);
     });
   } catch (error: any) {
     if (error instanceof Error && error.message.startsWith("Factory dependency preparation failed")) throw error;
-    const detail = `${error?.stderr ?? error?.stdout ?? error?.message ?? "unknown error"}`.trim();
-    throw new Error(`Factory dependency preparation failed${detail ? `: ${detail.slice(-2_000)}` : "."}`);
+    throw dependencyPreparationFailure(error);
   } finally {
     await rm(scratchHome, { recursive: true, force: true });
   }
+}
+
+function dependencyPreparationFailure(error: any, fallback?: any) {
+  const detail = [error?.stderr, error?.stdout, error?.message, fallback?.stderr, fallback?.stdout, fallback?.message]
+    .map((value) => `${value ?? ""}`.trim()).find(Boolean);
+  const code = error?.code ?? fallback?.code;
+  const failure = new Error(`Factory dependency preparation failed${code === undefined ? "" : ` (${code})`}${detail ? `: ${detail.slice(-2_000)}` : "."}`);
+  return Object.assign(failure, code === undefined ? {} : { code });
 }
 
 export async function listChangedFiles(worktree: string, baseSha?: string) {
@@ -354,13 +394,73 @@ export async function releasePlanningWorktree(input: {
   await runGit(boundary.checkoutRoot, ["worktree", "remove", boundary.worktree]);
 }
 
-export async function assertFactoryCandidateUnchanged(worktree: string, expectedHead: string) {
+const CANDIDATE_HYGIENE_ENTRY_LIMIT = 20;
+const CANDIDATE_HYGIENE_ENTRY_LENGTH = 200;
+const CANDIDATE_HYGIENE_MESSAGE_LIST_LENGTH = 1_200;
+
+/**
+ * Worktree state left behind by candidate-controlled commands. Only bounded
+ * `git status --porcelain` lines (status code + path) are carried, never file
+ * contents. A changed HEAD is not hygiene: it is an integrity failure and is
+ * thrown, never returned.
+ */
+export type FactoryCandidateHygiene =
+  | { status: "CLEAN" }
+  | { status: "DIRTY"; entries: string[]; totalEntries: number; truncated: boolean };
+
+function porcelainEntries(stdout: string) {
+  const tokens = stdout.split("\0");
+  const entries: string[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (!token) continue;
+    entries.push(token);
+    // `-z` renames/copies carry their source path as the next NUL-separated token.
+    if (/[RC]/.test(token.slice(0, 2))) index += 1;
+  }
+  return entries;
+}
+
+function boundedStatusEntry(value: string) {
+  const sanitized = value.replace(/[\u0000-\u001f\u007f]/g, "?");
+  return sanitized.length > CANDIDATE_HYGIENE_ENTRY_LENGTH
+    ? `${sanitized.slice(0, CANDIDATE_HYGIENE_ENTRY_LENGTH - 3)}...`
+    : sanitized;
+}
+
+export async function inspectFactoryCandidateHygiene(worktree: string, expectedHead: string): Promise<FactoryCandidateHygiene> {
   const [head, status] = await Promise.all([
     runGit(worktree, ["rev-parse", "HEAD"]),
     factoryCandidateStatus(worktree),
   ]);
   if (head.stdout.trim() !== expectedHead) throw new Error("Verification changed the candidate commit. Pull-request creation was blocked.");
-  if (status.stdout.length > 0) throw new Error("Verification left repository changes behind. Evidence must be produced from the exact clean candidate commit.");
+  const entries = porcelainEntries(status.stdout);
+  if (entries.length === 0) return { status: "CLEAN" };
+  return {
+    status: "DIRTY",
+    entries: entries.slice(0, CANDIDATE_HYGIENE_ENTRY_LIMIT).map(boundedStatusEntry),
+    totalEntries: entries.length,
+    truncated: entries.length > CANDIDATE_HYGIENE_ENTRY_LIMIT,
+  };
+}
+
+export function describeFactoryCandidateHygiene(hygiene: Extract<FactoryCandidateHygiene, { status: "DIRTY" }>) {
+  const listed: string[] = [];
+  let length = 0;
+  for (const entry of hygiene.entries) {
+    if (length + entry.length + 2 > CANDIDATE_HYGIENE_MESSAGE_LIST_LENGTH) break;
+    listed.push(entry);
+    length += entry.length + 2;
+  }
+  const remaining = hygiene.totalEntries - listed.length;
+  return `${hygiene.totalEntries} ${hygiene.totalEntries === 1 ? "path" : "paths"}: ${listed.join(", ")}${remaining > 0 ? `, and ${remaining} more` : ""}`;
+}
+
+export async function assertFactoryCandidateUnchanged(worktree: string, expectedHead: string) {
+  const hygiene = await inspectFactoryCandidateHygiene(worktree, expectedHead);
+  if (hygiene.status === "DIRTY") {
+    throw new Error(`Verification left repository changes behind (${describeFactoryCandidateHygiene(hygiene)}). Evidence must be produced from the exact clean candidate commit.`);
+  }
 }
 
 export async function commitFactoryChanges(input: {
