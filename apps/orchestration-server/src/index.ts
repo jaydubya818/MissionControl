@@ -81,6 +81,7 @@ import { localQualificationRepositoryBinding } from "./localQualificationReposit
 import { resolveServerBinding } from "./runtimeServerConfig.js";
 import os from "node:os";
 import { parseFactoryVersionBindings } from "./factoryStartupReadiness.js";
+import { nextCoordinatorTickDelay, type CoordinatorTickResult } from "./coordinatorTickBackoff.js";
 
 // Fab enrollment/configuration is explicit startup input. Capture its selected source
 // before MC's legacy dotenv loading so repository dotenv cannot enroll or override it.
@@ -118,6 +119,7 @@ const { host: HOST, port: PORT } = resolveServerBinding();
 const CONVEX_URL = process.env.CONVEX_URL ?? "";
 const PROJECT_SLUG = process.env.PROJECT_SLUG ?? "openclaw";
 const TICK_INTERVAL_MS = parseInt(process.env.TICK_INTERVAL_MS ?? "30000", 10);
+const COORDINATOR_IDLE_MAX_MS = parseInt(process.env.COORDINATOR_IDLE_MAX_MS ?? "300000", 10);
 const AGENTS_DIR = process.env.AGENTS_DIR ?? path.resolve(process.cwd(), "../../agents");
 const AUTOMATION_REPOSITORY_ROOT = path.resolve(process.env.AUTOMATION_REPOSITORY_ROOT ?? process.cwd());
 const CODEX_FACTORY_WORKER_ENABLED = process.env.CODEX_FACTORY_WORKER_ENABLED === "true";
@@ -436,7 +438,7 @@ const activeAutomationExecutions = new Map<string, { claimId: string; controller
 const READ_ONLY_EXECUTION_OWNER = "orchestration-server:read-only-automation";
 const READ_ONLY_EXECUTION_LEASE_MS = 60_000;
 const READ_ONLY_EXECUTION_HEARTBEAT_MS = 20_000;
-let tickTimer: ReturnType<typeof setInterval> | null = null;
+let tickTimer: ReturnType<typeof setTimeout> | null = null;
 let lastTickAt: number | null = null;
 let lastTickResult: any = null;
 let tickCount = 0;
@@ -1870,14 +1872,21 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
   startedAt = Date.now();
 
   if (options.coordinatorEnabled !== false && !OFFLINE_FACTORY_WORKER_ENABLED && !SHADOW_PROVIDER_ONLY) {
-    tickTimer = setInterval(() => {
-      runTick().catch((err) => {
-        console.error("[orchestration] Tick loop error:", err);
-      });
-    }, TICK_INTERVAL_MS);
+    // Adaptive interval (#262): idle or failing ticks back off to COORDINATOR_IDLE_MAX_MS; any action resets it.
+    let tickDelayMs = TICK_INTERVAL_MS;
+    const scheduleTick = (result: CoordinatorTickResult) => {
+      tickDelayMs = nextCoordinatorTickDelay(tickDelayMs, result, TICK_INTERVAL_MS, COORDINATOR_IDLE_MAX_MS);
+      tickTimer = setTimeout(() => {
+        runTick().catch((err) => {
+          console.error("[orchestration] Tick loop error:", err);
+          return { error: String(err) };
+        }).then(scheduleTick);
+      }, tickDelayMs);
+    };
 
     runTick().then((result) => {
       console.log(`[orchestration] Initial tick complete:`, result);
+      scheduleTick(result);
     });
   }
   void startFactoryExecution();
@@ -1891,7 +1900,7 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
 
   process.on("SIGINT", async () => {
     console.log("\n[orchestration] Shutting down...");
-    if (tickTimer) clearInterval(tickTimer);
+    if (tickTimer) clearTimeout(tickTimer);
     factoryHostReporter?.stop();
     await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), accountingRuntime.stop()]);
     await Promise.all(factoryHarnessRegistry.registrations().map(({ adapter }) =>
@@ -1908,7 +1917,7 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
 
   process.on("SIGTERM", async () => {
     console.log("\n[orchestration] SIGTERM received, shutting down...");
-    if (tickTimer) clearInterval(tickTimer);
+    if (tickTimer) clearTimeout(tickTimer);
     factoryHostReporter?.stop();
     await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), accountingRuntime.stop()]);
     await Promise.all(factoryHarnessRegistry.registrations().map(({ adapter }) =>
