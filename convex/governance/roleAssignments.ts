@@ -1,8 +1,10 @@
 import { mutation, query } from "../lib/missionScopedFunctions";
 import type { MutationCtx } from "../_generated/server";
+import type { Id } from "../_generated/dataModel";
 import { v } from "convex/values";
 import {
   COMPANY_PERMISSIONS,
+  isCompanyAdminRole,
   requireCompanyAccess,
   requireCompanyPermission,
 } from "../lib/companyAccess";
@@ -86,6 +88,50 @@ export const assignRole = mutation({
 
     return await ctx.db.get(id);
   },
+});
+
+/**
+ * Narrow one exact recorded tenant-wide assignment to one workspace of the same company, in place:
+ * the same row and role with a smaller scope, so no new grant. Company-admin action (MANAGE_MEMBERS),
+ * audited before/after. Company owner/admin roles are never narrowed. Repeating it for the same workspace is a readback.
+ */
+export async function narrowAssignmentToProject(
+  ctx: MutationCtx,
+  args: { assignmentId: Id<"roleAssignments">; projectId: Id<"projects"> }
+) {
+  const assignment = await ctx.db.get(args.assignmentId);
+  const operator = assignment ? await ctx.db.get(assignment.operatorId) : null;
+  if (!assignment || !operator) throw new Error("Role assignment is unavailable.");
+  const actor = await requireCompanyPermission(ctx, operator.tenantId, COMPANY_PERMISSIONS.MANAGE_MEMBERS);
+  const [role, project] = await Promise.all([ctx.db.get(assignment.roleId), ctx.db.get(args.projectId)]);
+  if (!role || role.tenantId !== operator.tenantId) throw new Error("Operator and role must belong to the same company.");
+  if (!project || project.tenantId !== operator.tenantId) throw new Error("Project role scope must belong to the operator company.");
+  if (assignment.scope?.type === "project" && assignment.scope.id === project._id) return assignment;
+  if (assignment.scope?.type !== "tenant" || assignment.scope.id !== operator.tenantId) {
+    throw new Error("Only an exact tenant-scoped assignment can be narrowed.");
+  }
+  if (isCompanyAdminRole(role)) throw new Error("Company owner and administrator roles cannot be narrowed.");
+  const beforeState = { assignmentId: assignment._id, roleId: role._id, scope: assignment.scope };
+  const scope = { type: "project" as const, id: project._id };
+  await ctx.db.patch(assignment._id, { scope });
+  await ctx.db.insert("activities", {
+    tenantId: operator.tenantId,
+    projectId: project._id,
+    actorType: "HUMAN",
+    actorId: actor.operatorId ?? "demo:company-administrator",
+    action: "COMPANY_ROLE_SCOPE_NARROWED",
+    description: `Role "${role.name}" for "${operator.name}" narrowed to workspace "${project.name}"`,
+    targetType: "OPERATOR",
+    targetId: operator._id,
+    beforeState,
+    afterState: { assignmentId: assignment._id, roleId: role._id, scope },
+  });
+  return await ctx.db.get(assignment._id);
+}
+
+export const narrowToProject = mutation({
+  args: { assignmentId: v.id("roleAssignments"), projectId: v.id("projects") },
+  handler: (ctx, args) => narrowAssignmentToProject(ctx, args),
 });
 
 export const listAssignments = query({
