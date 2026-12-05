@@ -158,6 +158,37 @@ export function connectionLifetimeCap(kind: SofieConnectionKind | undefined, mis
   }
   return null;
 }
+/** The single enrolled confirmation installation whose MissionControl owner is `ownerId`; null when none or ambiguous. */
+export function installationOwnedBy(ownerId: string, raw: string | undefined = process.env.MC_SOFIE_CONFIRMATION_INSTALLATIONS): string | null {
+  let all: unknown; try { all = JSON.parse(raw ?? 'null'); } catch { return null; }
+  if (!all || typeof all !== 'object' || Array.isArray(all)) return null;
+  const owned = Object.keys(all).filter(id => { try { return confirmationInstallation(id, raw).missionControlOwnerId === ownerId; } catch { return false; } });
+  return owned.length === 1 ? owned[0] : null;
+}
+export type PreEnrollmentBinding = {
+  ownerId: string; keyId: string; ownerAuthId?: string | null;
+  project?: { _id: string; metadata?: Record<string, unknown> | null } | null;
+  repository?: { _id: string; projectId?: string | null; repository?: string | null } | null;
+};
+/**
+ * Before an operator enrollment is installed, a Sofie connection may be owned by (a) the Sofie application owner (legacy, unchanged) or
+ * (b) the MissionControl owner of exactly one enrolled confirmation installation (host-owned MC_SOFIE_CONFIRMATION_INSTALLATIONS), and then
+ * ONLY in that installation's own workspace: the owner's subject is the installation's ownerSubject, the project is INSTALLED_NONPRODUCTION
+ * with productionAuthority false and metadata.installationId equal to the installation, and the installation's approved repository
+ * record belongs to that project with the approved repository name. The Sofie application key id is required either way.
+ */
+export function preEnrollmentConnectionOwner(b: PreEnrollmentBinding, env: Record<string, string | undefined> = process.env): boolean {
+  if (!env.MC_SOFIE_APPLICATION_KEY_ID || b.keyId !== env.MC_SOFIE_APPLICATION_KEY_ID) return false;
+  if (env.MC_SOFIE_APPLICATION_OWNER_ID && b.ownerId === env.MC_SOFIE_APPLICATION_OWNER_ID) return true;
+  const raw = env.MC_SOFIE_CONFIRMATION_INSTALLATIONS, installationId = installationOwnedBy(b.ownerId, raw);
+  if (!installationId) return false;
+  let installation: ConfirmationInstallation; try { installation = confirmationInstallation(installationId, raw); } catch { return false; }
+  const m = b.project?.metadata;
+  return !!b.project && !!m && m.sofieMode === 'INSTALLED_NONPRODUCTION' && m.productionAuthority === false && m.installationId === installationId
+    && typeof b.ownerAuthId === 'string' && b.ownerAuthId === installation.ownerSubject
+    && !!b.repository && b.repository._id === installation.repositoryId && b.repository.projectId === b.project._id
+    && b.repository.repository === installation.repository;
+}
 /** The narrowly scoped server credential: per installation, usable only for the two confirmation submissions. */
 export function submitterSecret(installationId: string, raw: string | undefined = process.env.MC_SOFIE_CONFIRMATION_SUBMITTER_SECRETS): string {
   let all: any; try { all = JSON.parse(raw ?? 'null'); } catch { return refuse('SUBMITTER_CONFIG'); }
