@@ -424,6 +424,47 @@ describe("retry evidence and authority boundaries", () => {
     expect(f.tables).toEqual(before);
   });
 
+  async function authorizedPublication() {
+    const f = await configuredFixture();
+    const first = await f.invoke(retryVerification, retryArgs);
+    expect(await reportVerdict(f, first.workflowRun, "PASS")).toMatchObject({ verdict: "VERIFIED" });
+    const continuation = await f.db.get(first.workflowRun.verificationAttemptBinding.sourceAttemptId);
+    await f.db.patch("role-1", { permissions: ["workorders.dispatch", "approvals.decide"] });
+    await f.invoke(decideApprovalDecision, { approvalDecisionId: continuation.factoryContinuation.approvalDecisionId,
+      decision: "APPROVE", reason: "Synthetic operator approves this exact verified candidate." });
+    await f.db.patch("host-1", { workerRuntime: undefined });
+    await f.invoke(claimInternal, { workflowRunId: continuation._id, ownerId: "publisher", leaseId: "publication-lease", leaseDurationMs: 120_000 });
+    const permit = await f.invoke(authorizePublicationInternal, { workflowRunId: continuation._id, ownerId: "publisher",
+      leaseId: "publication-lease", candidateRevision: CANDIDATE_SHA });
+    expect(permit).toMatchObject({ authorized: true });
+    const publishing = await f.db.get(continuation._id);
+    await f.db.patch(continuation._id, { lease: { ...publishing.lease, expiresAt: Date.now() - 1 } });
+    return { f, continuation, permit };
+  }
+
+  it("releases an unused publication permit when the worker failed before recording publication intent", async () => {
+    const { f, continuation } = await authorizedPublication();
+    const reclaimed = await f.invoke(claimInternal, { workflowRunId: continuation._id, ownerId: "publisher",
+      leaseId: "retry-lease", leaseDurationMs: 120_000 });
+    expect(reclaimed).toMatchObject({ claimed: true, publicationCheckpoint: { reconciliationOnly: false, candidateRevision: CANDIDATE_SHA } });
+    const released = await f.db.get(continuation._id);
+    expect(released.factoryContinuation).toMatchObject({ status: "READY_TO_PUBLISH" });
+    expect(released.factoryContinuation.publicationPermitId).toBeUndefined();
+    expect(await f.invoke(authorizePublicationInternal, { workflowRunId: continuation._id, ownerId: "publisher",
+      leaseId: "retry-lease", candidateRevision: CANDIDATE_SHA })).toMatchObject({ authorized: true, candidateRevision: CANDIDATE_SHA });
+  });
+
+  it("keeps read-only reconciliation once publication intent was durably recorded", async () => {
+    const { f, continuation, permit } = await authorizedPublication();
+    await f.db.insert("runEvents", { workflowRunId: continuation._id, sequenceNumber: 999, eventType: "PUBLICATION_REQUESTED",
+      idempotencyKey: `publication-request:${continuation.runId}:${permit.publicationPermitId}` });
+    const reclaimed = await f.invoke(claimInternal, { workflowRunId: continuation._id, ownerId: "publisher",
+      leaseId: "reconcile-lease", leaseDurationMs: 120_000 });
+    expect(reclaimed).toMatchObject({ claimed: true, publicationCheckpoint: { reconciliationOnly: true,
+      publicationPermit: { id: permit.publicationPermitId } } });
+    expect((await f.db.get(continuation._id)).factoryContinuation).toMatchObject({ status: "PUBLICATION_AUTHORIZED" });
+  });
+
   it("preserves two failed candidates and evidence across repeated verification retries", async () => {
     const f = await configuredFixture();
     const first = await f.invoke(retryVerification, retryArgs);

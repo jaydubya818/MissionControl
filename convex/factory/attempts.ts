@@ -116,7 +116,7 @@ import {
 import { deterministicFactoryOperation } from "../lib/factoryWorkflowContract";
 import { mapOfflineVerification } from "../lib/offlineVerification";
 
-const EVENT_TYPES = new Set([
+export const EVENT_TYPES = new Set([
   "RUN_STARTED", "STEP_STARTED", "STEP_COMPLETED", "TOOL_CALLED",
   "COMMAND_EXECUTED", "FILE_CHANGED", "ARTIFACT_CREATED", "CHECKPOINT_CREATED",
   "RETRY_STARTED", "RETRY_COMPLETED", "HUMAN_INTERVENTION_REQUESTED",
@@ -860,6 +860,22 @@ export const claimInternal = serviceInternalMutation(["attempts.claim", "verific
     }
 
     let publicationCheckpoint: any;
+    if (run.verificationSubject?.version === 2 && run.factoryContinuation?.status === "PUBLICATION_AUTHORIZED"
+      && !run.subjectPublicationBinding) {
+      // A v2 worker records PUBLICATION_REQUESTED before any provider write. Without that
+      // intent no write can have happened, so the unused permit is released for a fresh,
+      // lease-bound authorization instead of forcing read-only reconciliation forever.
+      const permitId = run.factoryContinuation.publicationPermitId;
+      const intent = permitId ? await ctx.db.query("runEvents")
+        .withIndex("by_idempotency", (q) => q.eq("idempotencyKey", `publication-request:${run.runId}:${permitId}`))
+        .first() : null;
+      if (!intent) {
+        const { publicationPermitId: _permit, publicationPermitLeaseId: _permitLease, publicationAuthorizedAt: _authorizedAt, publicationValidUntil: _validUntil,
+          ...unconsumed } = run.factoryContinuation as any;
+        run.factoryContinuation = { ...unconsumed, status: "READY_TO_PUBLISH" };
+        await ctx.db.patch(run._id, { factoryContinuation: run.factoryContinuation });
+      }
+    }
     if (["READY_TO_PUBLISH", "PUBLICATION_AUTHORIZED"].includes(run.factoryContinuation?.status ?? "")) {
       const continuation = run.factoryContinuation!;
       const publicationSource = run.metadata?.verificationCandidateContinuation
