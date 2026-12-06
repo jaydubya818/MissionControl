@@ -41,6 +41,7 @@ import {
   loadTaskProjections,
   taskWorkOrderLinkError,
 } from "./lib/taskProjection";
+import { loadCoordinatorSnapshot } from "./lib/coordinatorSnapshot";
 import {
   buildWorkflowStateCompatibilityReport,
   validateWorkflowTransitionContext,
@@ -317,6 +318,12 @@ export const listAll = query({
     }
     return await loadTaskProjections(ctx, tasks, args.projectId);
   },
+});
+
+/** Projection-free snapshot for the orchestration-server coordinator tick (MissionControl #262). */
+export const coordinatorSnapshot = query({
+  args: {},
+  handler: async (ctx) => await loadCoordinatorSnapshot(ctx),
 });
 
 export const listByWorkOrder = query({

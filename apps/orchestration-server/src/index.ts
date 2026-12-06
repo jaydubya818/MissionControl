@@ -463,11 +463,13 @@ let controlPlaneClock: ControlPlaneClockMeasurement | null = null;
 async function runTick(): Promise<any> {
   try {
     // 1. Fetch current state from Convex
-    const [inboxTasks, allTasks, agents] = await Promise.all([
-      client.query(ConvexQueries.tasks.listByStatus as any, { status: "INBOX" }),
-      client.query(ConvexQueries.tasks.listAll as any, {}),
+    // Projection-free task snapshot (#262): the tick needs raw task fields only.
+    const [snapshot, agents] = await Promise.all([
+      client.query(ConvexQueries.tasks.coordinatorSnapshot as any, {}),
       client.query(ConvexQueries.agents.listAll as any, {}),
     ]);
+    const inboxTasks = snapshot?.inboxTasks ?? [];
+    const allTasks = snapshot?.allTasks ?? [];
     const decomposedParentIds = new Set(
       (allTasks ?? [])
         .map((task: any) => task.parentTaskId)
