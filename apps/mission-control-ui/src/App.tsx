@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef, lazy, Suspense } from "react";
 import { useMutation, useQuery } from "convex/react";
+import { useGatedQuery } from "./hooks/useGatedQuery";
 import { AnimatePresence, motion } from "framer-motion";
 import { api } from "../../../convex/_generated/api";
 import type { Doc, Id } from "../../../convex/_generated/dataModel";
@@ -484,7 +485,7 @@ function viewToSection(view: MainView): CommandSection {
 
 function useHeaderMetrics(projectId: Id<"projects"> | null) {
   const agents = useQuery(api.agents.listAll, projectId ? { projectId } : "skip");
-  const tasks = useQuery(api.tasks.listAll, projectId ? { projectId } : "skip");
+  const tasks = useGatedQuery(api.tasks.listAll, projectId ? { projectId } : "skip");
   const [statusTick, setStatusTick] = useState(() => Date.now());
   const activeCount = agents?.filter((a) => a.status === "ACTIVE").length ?? 0;
   const taskCount = tasks?.length ?? 0;

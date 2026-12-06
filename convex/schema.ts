@@ -5708,6 +5708,7 @@ export const schemaTablesPartTwo = {
     .index("by_project", ["projectId"])
     .index("by_mission", ["missionId"])
     .index("by_work_order", ["workOrderId"])
+    .index("by_work_order_status", ["workOrderId", "status"])
     .index("by_work_order_attempt_purpose", ["workOrderId", "attemptPurpose"])
     .index("by_work_order_candidate_ready", ["workOrderId", "candidateReadyAt"])
     .index("by_repository_status", ["repositoryId", "status"])

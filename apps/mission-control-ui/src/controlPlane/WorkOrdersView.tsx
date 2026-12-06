@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
+import { useGatedQuery } from "../hooks/useGatedQuery";
 import { WorkOrderReadinessPanel } from "./WorkOrderReadinessPanel";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../../../../convex/_generated/api";
@@ -205,13 +206,13 @@ export function WorkOrdersView({ projectId }: { projectId: Id<"projects"> | null
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const workOrders = useQuery(api.workOrders.list, projectId ? { projectId } : {});
+  const workOrders = useGatedQuery(api.workOrders.list, projectId ? { projectId } : {});
   const agents = useQuery(api.agents.listAll, projectId ? { projectId } : {});
   const accessibleSelectedId =
     selectedId && workOrders?.some((workOrder) => workOrder._id === selectedId)
       ? selectedId
       : null;
-  const selected = useQuery(
+  const selected = useGatedQuery(
     api.workOrders.get,
     accessibleSelectedId
       ? { workOrderId: accessibleSelectedId as Id<"workOrders"> }
@@ -234,7 +235,7 @@ export function WorkOrdersView({ projectId }: { projectId: Id<"projects"> | null
     api.projects.listCodeScopes,
     dispatchRepositoryId ? { repositoryId: dispatchRepositoryId } : "skip"
   );
-  const activeFactory = useQuery(
+  const activeFactory = useGatedQuery(
     api["factory/configuration"].getActiveForWorkOrder,
     accessibleSelectedId
       ? { workOrderId: accessibleSelectedId as Id<"workOrders"> }
@@ -501,7 +502,7 @@ export function WorkOrdersView({ projectId }: { projectId: Id<"projects"> | null
   const selectedDispatchFactoryVersionId = selected
     ? dispatchFactorySelections[selected.workOrder._id] ?? ""
     : "";
-  const workOrderReadiness = useQuery(api.workOrders.readiness,
+  const workOrderReadiness = useGatedQuery(api.workOrders.readiness,
     selected && (selected.workOrder.repositoryId || selected.workOrder.missionId) ? {
       workOrderId: selected.workOrder._id,
       factoryDefinitionVersionId: selectedDispatchFactoryVersionId
