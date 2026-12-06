@@ -118,6 +118,7 @@ import type * as lib_contextPackages from "../lib/contextPackages.js";
 import type * as lib_contextRegistryGate from "../lib/contextRegistryGate.js";
 import type * as lib_continuousResearchEvidence from "../lib/continuousResearchEvidence.js";
 import type * as lib_continuousResearchProjection from "../lib/continuousResearchProjection.js";
+import type * as lib_coordinatorSnapshot from "../lib/coordinatorSnapshot.js";
 import type * as lib_currentVerification from "../lib/currentVerification.js";
 import type * as lib_deliveryAuthorization from "../lib/deliveryAuthorization.js";
 import type * as lib_demoSeedExtensions from "../lib/demoSeedExtensions.js";
@@ -491,6 +492,7 @@ declare const fullApi: ApiFromModules<{
   "lib/contextRegistryGate": typeof lib_contextRegistryGate;
   "lib/continuousResearchEvidence": typeof lib_continuousResearchEvidence;
   "lib/continuousResearchProjection": typeof lib_continuousResearchProjection;
+  "lib/coordinatorSnapshot": typeof lib_coordinatorSnapshot;
   "lib/currentVerification": typeof lib_currentVerification;
   "lib/deliveryAuthorization": typeof lib_deliveryAuthorization;
   "lib/demoSeedExtensions": typeof lib_demoSeedExtensions;
