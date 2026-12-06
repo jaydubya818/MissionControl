@@ -392,6 +392,38 @@ describe("retry evidence and authority boundaries", () => {
       publicationCheckpoint: { workspaceSource: { workflowRunId: "source-1" } } });
   });
 
+  it("resumes the approved Attempt for publication after the post-commit verifier sync clears the WorkOrder pointer", async () => {
+    const f = await configuredFixture();
+    const first = await f.invoke(retryVerification, retryArgs);
+    expect(await reportVerdict(f, first.workflowRun, "PASS")).toMatchObject({ verdict: "VERIFIED" });
+    // syncCompletedVerificationOutcomeInternal runs after commit and syncs the terminal verifier run.
+    await f.invoke(syncExecutionOutcome, { workflowRunId: first.workflowRun._id, eventType: "RUN_COMPLETED" });
+    const continuation = await f.db.get(first.workflowRun.verificationAttemptBinding.sourceAttemptId);
+    expect(continuation).toMatchObject({ status: "PAUSED", executionPhase: "AWAITING_HUMAN_REVIEW" });
+    await f.db.patch("role-1", { permissions: ["workorders.dispatch", "approvals.decide"] });
+    await f.invoke(decideApprovalDecision, { approvalDecisionId: continuation.factoryContinuation.approvalDecisionId,
+      decision: "APPROVE", reason: "Synthetic operator approves this exact verified candidate." });
+    expect(await f.db.get("work-order-1")).toMatchObject({ currentExecutionRunId: continuation._id });
+    await f.db.patch("host-1", { workerRuntime: undefined });
+    const claim = await f.invoke(claimInternal, { workflowRunId: continuation._id, ownerId: "publisher", leaseId: "publication-lease", leaseDurationMs: 120_000 });
+    expect(claim).toMatchObject({ claimed: true, publicationCheckpoint: { candidateRevision: CANDIDATE_SHA } });
+    expect(await f.db.get(continuation._id)).toMatchObject({ status: "RUNNING" });
+  });
+
+  it("refuses to resume publication while another run is the WorkOrder's active execution", async () => {
+    const f = await configuredFixture();
+    const first = await f.invoke(retryVerification, retryArgs);
+    expect(await reportVerdict(f, first.workflowRun, "PASS")).toMatchObject({ verdict: "VERIFIED" });
+    const continuation = await f.db.get(first.workflowRun.verificationAttemptBinding.sourceAttemptId);
+    await f.db.insert("workflowRuns", { _id: "competing-run", workOrderId: "work-order-1", attemptPurpose: "IMPLEMENTATION", status: "RUNNING" });
+    await f.db.patch("work-order-1", { currentExecutionRunId: "competing-run" });
+    await f.db.patch("role-1", { permissions: ["workorders.dispatch", "approvals.decide"] });
+    const before = structuredClone(f.tables);
+    await expect(f.invoke(decideApprovalDecision, { approvalDecisionId: continuation.factoryContinuation.approvalDecisionId,
+      decision: "APPROVE", reason: "Synthetic operator approves this exact verified candidate." })).rejects.toThrow(/another execution run is active/i);
+    expect(f.tables).toEqual(before);
+  });
+
   it("preserves two failed candidates and evidence across repeated verification retries", async () => {
     const f = await configuredFixture();
     const first = await f.invoke(retryVerification, retryArgs);

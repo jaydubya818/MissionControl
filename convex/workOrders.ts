@@ -793,6 +793,14 @@ async function applyFactoryHumanReviewDecision(ctx: any, input: {
   const outcome = factoryHumanReviewOutcome(input.decision);
   const now = Date.now();
   if (outcome === "RESUME_PUBLISH") {
+    // The post-commit verifier sync clears the WorkOrder's execution pointer, and claim
+    // admits only the WorkOrder's current run: re-point it at the resumed Attempt unless
+    // another run is genuinely active.
+    const currentRun = input.workOrder.currentExecutionRunId && input.workOrder.currentExecutionRunId !== input.run._id
+      ? await ctx.db.get(input.workOrder.currentExecutionRunId) : null;
+    if (currentRun && ACTIVE_RUN_STATUSES.includes(currentRun.status as any)) {
+      throw new Error("Publication cannot resume while another execution run is active for this WorkOrder.");
+    }
     const idempotencyKey = `${input.sourceReceipt.idempotencyKey ?? input.sourceReceipt._id}:human-review:${input.approvalDecision._id}`;
     let resolvedReceipt = await ctx.db.query("verificationReceipts")
       .withIndex("by_idempotency", (q: any) => q.eq("idempotencyKey", idempotencyKey))
@@ -898,6 +906,7 @@ async function applyFactoryHumanReviewDecision(ctx: any, input: {
         approvedAt: now,
       },
     });
+    await ctx.db.patch(input.workOrder._id, { currentExecutionRunId: input.run._id, updatedAt: now });
     await insertFactoryReviewRunEvent(ctx, input.run, {
       idempotencyKey: `factory-human-review:${input.run.runId}:${input.approvalDecision._id}:resumed`,
       eventType: "RUN_RESUMED",
