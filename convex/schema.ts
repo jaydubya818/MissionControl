@@ -282,6 +282,8 @@ const runEventType = v.union(
   v.literal("INDEPENDENT_REVIEW_STARTED"),
   v.literal("VERIFICATION_RECEIPT_CREATED"),
   v.literal("CANDIDATE_READY"),
+  v.literal("PUBLICATION_REQUESTED"),
+  v.literal("PUBLICATION_RECONCILED"),
   v.literal("SANDBOX_REQUESTED"),
   v.literal("SANDBOX_ALLOCATED"),
   v.literal("SANDBOX_STARTED"),
