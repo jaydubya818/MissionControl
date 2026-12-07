@@ -2157,6 +2157,13 @@ type DispatchArgs = {
 type DispatchContextOptions = {
   initialContext?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
+  /**
+   * Set only by `dispatchServiceInternal`, which is reachable solely from the
+   * HMAC-verified, exact-scope `serviceCommands.dispatchWorkOrder` action. That
+   * action has already authorized the service identity against this WorkOrder's
+   * workspace and repository, so no human company membership exists to check.
+   */
+  serviceAuthorized?: boolean;
 };
 
 async function remoteRetryEvaluationState(ctx: MutationCtx, priorRun: any, existingRuns: any[]) {
@@ -2387,11 +2394,14 @@ export async function dispatchWorkOrder(
     if (!workOrder) {
       throw new Error("WorkOrder not found");
     }
-    const deliveryAccess = await requireAuthorizedDeliveryScope(
-      ctx,
-      workOrder.projectId,
-      COMPANY_PERMISSIONS.DISPATCH_WORK
-    );
+    const serviceAuthorized = options.serviceAuthorized === true && args.actorType === "SYSTEM";
+    const deliveryAccess = serviceAuthorized
+      ? null
+      : await requireAuthorizedDeliveryScope(
+        ctx,
+        workOrder.projectId,
+        COMPANY_PERMISSIONS.DISPATCH_WORK
+      );
     assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
     let actorId = args.actorId;
     if (args.actorType === "HUMAN") {
@@ -2842,27 +2852,35 @@ export async function dispatchWorkOrder(
           createdAt: Date.now(),
         });
       } else {
-        const scopeAccess = await requireWorkspaceAccess(
-          ctx,
-          refreshedWorkOrder.tenantId,
-          refreshedWorkOrder.projectId,
-          { permission: COMPANY_PERMISSIONS.DISPATCH_WORK }
-        );
-        assertAuthorizedDeliveryRecord(scopeAccess, refreshedWorkOrder);
-        authenticatedOperatorId = scopeAccess.membership.operatorId;
-        const broadDispatchAccess = scopeAccess.membership.canManageCompany || scopeAccess.roleNames.some((name) => /workspace lead|product manager|company|owner|admin/i.test(name));
-        const scopedMembership = effectiveScope.owningTeamId
-          ? scopeAccess.teamMemberships?.find((item) => item.teamId === effectiveScope.owningTeamId)
-          : undefined;
-        if (!broadDispatchAccess && !scopedMembership) {
-          throw new Error("Dispatch is limited to the operator's assigned team.");
-        }
-        if (
-          !broadDispatchAccess &&
-          scopedMembership?.role === "DEVELOPER" &&
-          (!effectiveScope.ownerMemberId || !scopeAccess.memberProfiles?.some((profile) => profile._id === effectiveScope.ownerMemberId))
-        ) {
-          throw new Error("Developers may dispatch only WorkOrders they own.");
+        // Human operator membership and team-role limits apply to human dispatch only. A
+        // service-authorized dispatch was already bound to this exact workspace and
+        // repository by the signed command; every scope, owner, environment and host
+        // check below still runs and is recorded in the receipt.
+        const scopeAccess = serviceAuthorized
+          ? null
+          : await requireWorkspaceAccess(
+            ctx,
+            refreshedWorkOrder.tenantId,
+            refreshedWorkOrder.projectId,
+            { permission: COMPANY_PERMISSIONS.DISPATCH_WORK }
+          );
+        if (scopeAccess) {
+          assertAuthorizedDeliveryRecord(scopeAccess, refreshedWorkOrder);
+          authenticatedOperatorId = scopeAccess.membership.operatorId;
+          const broadDispatchAccess = scopeAccess.membership.canManageCompany || scopeAccess.roleNames.some((name) => /workspace lead|product manager|company|owner|admin/i.test(name));
+          const scopedMembership = effectiveScope.owningTeamId
+            ? scopeAccess.teamMemberships?.find((item) => item.teamId === effectiveScope.owningTeamId)
+            : undefined;
+          if (!broadDispatchAccess && !scopedMembership) {
+            throw new Error("Dispatch is limited to the operator's assigned team.");
+          }
+          if (
+            !broadDispatchAccess &&
+            scopedMembership?.role === "DEVELOPER" &&
+            (!effectiveScope.ownerMemberId || !scopeAccess.memberProfiles?.some((profile) => profile._id === effectiveScope.ownerMemberId))
+          ) {
+            throw new Error("Developers may dispatch only WorkOrders they own.");
+          }
         }
         const [repository, team, owner, codeScopes, hostBinding] = await Promise.all([
           effectiveScope.repositoryId ? ctx.db.get(effectiveScope.repositoryId) : null,
@@ -3748,7 +3766,7 @@ export const dispatch = mutation({
 
 export const dispatchServiceInternal = internalMutation({
   args: dispatchArgs,
-  handler: async (ctx, args) => await dispatchWorkOrder(ctx, args),
+  handler: async (ctx, args) => await dispatchWorkOrder(ctx, args, { serviceAuthorized: true }),
 });
 
 export const prepareResearchEvidenceWorkOrderInternal = internalMutation({
