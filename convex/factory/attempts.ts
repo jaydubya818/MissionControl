@@ -96,7 +96,7 @@ import {
 import { executionProfileProjectionBlockers } from "../lib/executionProfile";
 import { COMPANY_PERMISSIONS, requireWorkspaceAccess } from "../lib/companyAccess";
 import { assertAuthorizedDeliveryRecord } from "../lib/deliveryAuthorization";
-import { buildLocalCandidateRecoveryRows, buildVerificationCandidateContinuation } from "../lib/localCandidateRecovery";
+import { buildLocalCandidateRecoveryRows, buildValidatorCandidateAdoption, buildVerificationCandidateContinuation } from "../lib/localCandidateRecovery";
 import { assertQualificationActivation } from "../lib/factoryQualificationScope";
 import { offlineAttemptSourceCurrentnessIssues } from "../lib/factoryAttempt";
 import { validateOfflineAttemptEvidence } from "../lib/offlineAttemptEvidence";
@@ -3055,6 +3055,93 @@ export const recoverLocalCandidate = mutation({
   },
 });
 
+export const verifyAcceptedCandidate = mutation({
+  args: {
+    workOrderId: v.id("workOrders"),
+    predecessorWorkOrderId: v.id("workOrders"),
+    expectedCandidateSha: v.string(),
+    reason: v.string(),
+  },
+  handler: verifyAcceptedCandidateHandler,
+});
+
+/** Runs a VALIDATOR WorkOrder's own frozen verification contract, as a separate
+ * Policy V2 Verification Attempt, against the exact candidate of an accepted
+ * predecessor WorkOrder in the same Mission. No executor is replayed and the
+ * predecessor is never mutated. */
+export async function verifyAcceptedCandidateHandler(ctx: MutationCtx, args: {
+  workOrderId: Id<"workOrders">; predecessorWorkOrderId: Id<"workOrders">; expectedCandidateSha: string; reason: string;
+}, scheduleVerification: typeof schedulePolicyV2VerificationAttempt = schedulePolicyV2VerificationAttempt) {
+  const reason = args.reason.trim();
+  if (reason.length < 10 || reason.length > 1_000) {
+    throw new Error("Validator verification requires a reason between 10 and 1,000 characters.");
+  }
+  const [validator, predecessor] = await Promise.all([ctx.db.get(args.workOrderId), ctx.db.get(args.predecessorWorkOrderId)]);
+  if (!validator || !validator.projectId || !validator.tenantId || !predecessor) {
+    throw new Error("WorkOrder is unavailable or unauthorized.");
+  }
+  const access = await requireWorkspaceAccess(ctx, validator.tenantId, validator.projectId, {
+    permission: COMPANY_PERMISSIONS.DISPATCH_WORK,
+  });
+  assertAuthorizedDeliveryRecord(access, validator);
+  if (validator.missionRole !== "VALIDATOR" || !validator.missionId) {
+    throw new Error("Only a Mission validator WorkOrder can verify a predecessor candidate.");
+  }
+  if (validator.verificationContract?.schemaVersion !== 2 || validator.verificationContract.enforcementMode !== "ENFORCED"
+    || !validator.verificationContractDigest) {
+    throw new Error("The validator has no enforced frozen verification contract.");
+  }
+  if (predecessor.missionId !== validator.missionId || predecessor.tenantId !== validator.tenantId
+    || predecessor.projectId !== validator.projectId || predecessor.repositoryId !== validator.repositoryId) {
+    throw new Error("The predecessor is outside the validator's Mission, workspace and repository.");
+  }
+  if (predecessor.state !== "DONE" || predecessor.acceptedRevisionNumber === undefined) {
+    throw new Error("Only a predecessor WorkOrder that has been accepted can supply a candidate for validation.");
+  }
+  const predecessorAttempts = await ctx.db.query("workflowRuns")
+    .withIndex("by_work_order", (q: any) => q.eq("workOrderId", predecessor._id)).collect();
+  const source = predecessorAttempts
+    .filter((attempt: any) => attempt.attemptPurpose === "IMPLEMENTATION" && attempt.status === "COMPLETED"
+      && attempt.headSha === args.expectedCandidateSha
+      && attempt.workOrderRevisionNumber === predecessor.acceptedRevisionNumber
+      && attempt.verificationSubject?.kind === "GIT_CANDIDATE")
+    .sort((left: any, right: any) => (right.candidateReadyAt ?? 0) - (left.candidateReadyAt ?? 0)
+      || right.startedAt - left.startedAt || String(right._id).localeCompare(String(left._id)))[0];
+  if (!source) throw new Error("The expected sha is not the exact accepted candidate of the predecessor WorkOrder.");
+  const subject = source.verificationSubject as any;
+  if (subject.version !== 2) {
+    throw new Error("Validator verification requires a version-2 Git candidate subject.");
+  }
+  const actorId = access.membership.operatorId ? String(access.membership.operatorId) : "demo:company-administrator";
+  const attempts = await ctx.db.query("workflowRuns")
+    .withIndex("by_work_order", (q: any) => q.eq("workOrderId", validator._id)).collect();
+  let adopted: any = attempts.find((attempt: any) => attempt.metadata?.validatorCandidateAdoption?.predecessorAttemptId === source._id
+    && attempt.workOrderRevisionNumber === (validator.currentRevisionNumber ?? 1)
+    && attempt.verificationContractDigest === validator.verificationContractDigest);
+  const now = Date.now();
+  if (!adopted) {
+    const adoptionRunId = Math.random().toString(36).slice(2, 10);
+    const row = buildValidatorCandidateAdoption({ predecessorAttempt: source, validatorWorkOrder: validator,
+      adoptionRunId, requestedAt: now, actorId, reason });
+    await assertCapabilityWorkAuthority(ctx, source);
+    const adoptionId = await ctx.db.insert("workflowRuns", { ...row, capabilityAuthorities: source.capabilityAuthorities });
+    const { subjectId: _subjectId, digest: _digest, pullRequest: _pullRequest, ...identity } = subject;
+    const adoptedSubject = createPrepublicationGitVerificationSubject({ ...identity,
+      workOrderId: String(validator._id), workOrderRevisionNumber: validator.currentRevisionNumber ?? 1,
+      verificationContractDigest: validator.verificationContractDigest, sourceAttemptId: String(adoptionId) } as any);
+    await ctx.db.patch(adoptionId, { verificationSubject: adoptedSubject as any, candidateReadyAt: now,
+      executionBaseSha: source.executionBaseSha, headSha: source.headSha, treeSha: source.treeSha });
+    adopted = await ctx.db.get(adoptionId);
+    if (!adopted) throw new Error("Candidate adoption was not durably created.");
+    await insertEvent(ctx, adopted, { idempotencyKey: `validator-candidate-adoption:${String(source._id)}:${String(adoptionId)}`,
+      eventType: "CANDIDATE_READY", workflowStep: "candidate-adoption", actor: `human:${actorId}`,
+      status: "COMPLETED", startedAt: now, endedAt: now, commandSummary: reason,
+      metadata: { predecessorAttemptId: source._id, predecessorWorkOrderId: predecessor._id,
+        candidateSha: source.headSha, treeSha: source.treeSha, sourceRevision: source.executionBaseSha, executorReplay: false } });
+  }
+  return await scheduleVerification(ctx, validator, adopted);
+}
+
 export const retryVerification = mutation({
   args: {
     workOrderId: v.id("workOrders"),
@@ -3214,7 +3301,7 @@ export async function retryVerificationHandler(ctx: MutationCtx, args: {
     return result;
 }
 
-async function resolveVerificationCandidateProducerAttempt(ctx: any, sourceAttempt: any) {
+export async function resolveVerificationCandidateProducerAttempt(ctx: any, sourceAttempt: any) {
   const seen = new Set<string>();
   let current = sourceAttempt;
   for (let depth = 0; depth < 16; depth += 1) {
@@ -3223,6 +3310,31 @@ async function resolveVerificationCandidateProducerAttempt(ctx: any, sourceAttem
       throw new Error("Verification candidate continuation contains a cyclic producer lineage.");
     }
     seen.add(currentId);
+    const adoption = current.metadata?.validatorCandidateAdoption;
+    if (adoption) {
+      const predecessor = await ctx.db.get(adoption.predecessorAttemptId);
+      if (!predecessor
+        || predecessor.attemptPurpose !== "IMPLEMENTATION"
+        || predecessor.status !== "COMPLETED"
+        || predecessor.workOrderId !== adoption.predecessorWorkOrderId
+        || predecessor.workOrderId === current.workOrderId
+        || predecessor.missionId !== current.missionId
+        || predecessor.projectId !== current.projectId
+        || predecessor.tenantId !== current.tenantId
+        || predecessor.repositoryId !== current.repositoryId
+        || adoption.predecessorExecutionManifestDigest !== predecessor.executionManifestDigest
+        || predecessor.executionBaseSha !== current.executionBaseSha
+        || predecessor.headSha !== current.headSha
+        || predecessor.treeSha !== current.treeSha
+        || predecessor.worktree !== current.worktree
+        || adoption.candidateSha !== current.headSha
+        || adoption.treeSha !== current.treeSha
+        || adoption.sourceRevision !== current.executionBaseSha) {
+        throw new Error("Validator candidate adoption no longer matches its immutable producer lineage.");
+      }
+      current = predecessor;
+      continue;
+    }
     const continuation = current.metadata?.verificationCandidateContinuation;
     if (!continuation) return current;
     const parent = await ctx.db.get(continuation.sourceAttemptId);

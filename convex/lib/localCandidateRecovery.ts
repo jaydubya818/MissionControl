@@ -166,3 +166,95 @@ export function buildVerificationCandidateContinuation(input: {
   });
   return continuation;
 }
+
+/** Re-homes an accepted predecessor's exact, immutable Git candidate under a
+ * VALIDATOR WorkOrder as a completed, non-executing source Attempt, so the
+ * existing Policy V2 verification scheduler can run a separate Verification
+ * Attempt against it under the validator's own frozen contract. The executor
+ * is never replayed. The caller binds a new canonical subject after insert
+ * because the source Attempt id and WorkOrder identity are part of it. */
+export function buildValidatorCandidateAdoption(input: {
+  predecessorAttempt: any;
+  validatorWorkOrder: any;
+  adoptionRunId: string;
+  requestedAt: number;
+  actorId: string;
+  reason: string;
+}) {
+  const source = input.predecessorAttempt;
+  const validator = input.validatorWorkOrder;
+  if (validator?.missionRole !== "VALIDATOR" || !validator.missionId) {
+    throw new Error("Candidate adoption requires a Mission validator WorkOrder.");
+  }
+  if (source?.status !== "COMPLETED" || source.attemptPurpose !== "IMPLEMENTATION") {
+    throw new Error("Candidate adoption requires a completed implementation Attempt.");
+  }
+  if (!source.executionManifestDigest || !source.executionBaseSha || !source.headSha || !source.treeSha
+    || source.verificationSubject?.kind === "FILE_OUTPUT") {
+    throw new Error("Candidate adoption requires an exact durable Git candidate identity.");
+  }
+  if (source.missionId !== validator.missionId || source.tenantId !== validator.tenantId
+    || source.projectId !== validator.projectId || source.repositoryId !== validator.repositoryId) {
+    throw new Error("Candidate adoption is outside the validator's Mission, workspace and repository scope.");
+  }
+  if (!validator.verificationContractDigest || !validator.qualityContractDigest) {
+    throw new Error("Candidate adoption requires the validator's frozen verification contract.");
+  }
+  const executionManifest = {
+    ...source.executionManifest,
+    causation: { ...source.executionManifest?.causation, workflowRunId: input.adoptionRunId },
+  };
+  const adopted: any = { ...source };
+  for (const key of ATTEMPT_LOCAL_FIELDS) delete adopted[key];
+  delete adopted.parentTaskId;
+  Object.assign(adopted, {
+    runId: input.adoptionRunId,
+    workOrderId: validator._id,
+    workOrderRevisionNumber: validator.currentRevisionNumber ?? 1,
+    workOrderRevisionId: validator.currentRevisionId,
+    verificationContractDigest: validator.verificationContractDigest,
+    qualityContractDigest: validator.qualityContractDigest,
+    missionId: validator.missionId,
+    missionRole: "VALIDATOR",
+    attemptPurpose: "IMPLEMENTATION",
+    executionManifest,
+    executionManifestDigest: `sha256:${computeCanonicalHash(executionManifest)}`,
+    isMutating: false,
+    status: "COMPLETED",
+    currentStepIndex: 1,
+    totalSteps: 1,
+    steps: [{
+      stepId: "candidate-adoption",
+      status: "DONE",
+      kind: "GATE",
+      isolation: "READ_ONLY",
+      failurePolicy: "BLOCK",
+      retryCount: 0,
+      completedAt: input.requestedAt,
+    }],
+    context: { source: "validator-candidate-adoption", predecessorAttemptId: source._id },
+    initialInput: `Adopt the exact accepted candidate from Attempt ${source.runId} for independent validation.`,
+    checkpointSummary: "Exact accepted candidate adopted for independent validation without executor replay.",
+    checkpointAt: input.requestedAt,
+    runtimeDisposition: "RECOVERABLE",
+    runtimeDispositionReason: input.reason,
+    runtimeReconciledAt: input.requestedAt,
+    startedAt: input.requestedAt,
+    completedAt: input.requestedAt,
+    metadata: {
+      validatorCandidateAdoption: {
+        predecessorAttemptId: source._id,
+        predecessorWorkOrderId: source.workOrderId,
+        predecessorExecutionManifestDigest: source.executionManifestDigest,
+        candidateSha: source.headSha,
+        treeSha: source.treeSha,
+        sourceRevision: source.executionBaseSha,
+        requestedAt: input.requestedAt,
+        requestedBy: input.actorId,
+        reason: input.reason,
+        executorReplay: false,
+      },
+    },
+  });
+  return adopted;
+}
