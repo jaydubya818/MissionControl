@@ -32,6 +32,18 @@ import {
 
 type RoutingCtx = QueryCtx | MutationCtx;
 
+/**
+ * Route qualification is recorded per workload class. A Factory version whose purpose is VERIFICATION runs
+ * verifier Attempts, so its route must be judged as VERIFICATION work (as dispatch preflight already does), not
+ * as the WorkOrder's SOFTWARE_CHANGE kind. Judging it by the WorkOrder kind made every VERIFICATION route
+ * unroutable for Mission VALIDATOR WorkOrders.
+ */
+export function executionRoutingWorkloadClass(purpose: string | undefined, workOrderKind: string | undefined) {
+  if (purpose === "VERIFICATION") return "VERIFICATION";
+  if (purpose === "INTELLIGENT_AUTOMATION") return "AUTOMATION";
+  return workOrderKind ?? "SOFTWARE_CHANGE";
+}
+
 export const DEFAULT_EXECUTION_ROUTING_POLICY = {
   mode: "ADVISORY" as const,
   evidenceWindowDays: 30,
@@ -512,7 +524,7 @@ export async function buildExecutionRoutingPreview(
         executionBackend: backend,
       })
       && modelRouteQualifiedFor(catalogModel, {
-        workloadClass: workOrder.kind ?? "SOFTWARE_CHANGE",
+        workloadClass: executionRoutingWorkloadClass(version.purpose, workOrder.kind),
         riskClass: workOrderRiskToExecutionTier(workOrder.riskLevel),
         repositoryId: String(workOrder.repositoryId),
       })
