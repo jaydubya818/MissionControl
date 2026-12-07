@@ -306,6 +306,7 @@ import type * as lib_taskAuthority from "../lib/taskAuthority.js";
 import type * as lib_taskEvents from "../lib/taskEvents.js";
 import type * as lib_taskProjection from "../lib/taskProjection.js";
 import type * as lib_taskWorkflowState from "../lib/taskWorkflowState.js";
+import type * as lib_validatorHandoff from "../lib/validatorHandoff.js";
 import type * as lib_verificationPersistence from "../lib/verificationPersistence.js";
 import type * as lib_workOrderCompat from "../lib/workOrderCompat.js";
 import type * as lib_workOrderCreate from "../lib/workOrderCreate.js";
@@ -737,6 +738,7 @@ declare const fullApi: ApiFromModules<{
   "lib/taskEvents": typeof lib_taskEvents;
   "lib/taskProjection": typeof lib_taskProjection;
   "lib/taskWorkflowState": typeof lib_taskWorkflowState;
+  "lib/validatorHandoff": typeof lib_validatorHandoff;
   "lib/verificationPersistence": typeof lib_verificationPersistence;
   "lib/workOrderCompat": typeof lib_workOrderCompat;
   "lib/workOrderCreate": typeof lib_workOrderCreate;

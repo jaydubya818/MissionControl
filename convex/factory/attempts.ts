@@ -61,6 +61,7 @@ import {
 } from "@mission-control/workflow-engine/harness-contract";
 import { deriveVerificationIndependence } from "@mission-control/workflow-engine/verification-independence";
 import { requireRepositoryDispatchAdmission } from "./incidentControls";
+import { discoverValidatorHandoffs, selectAcceptedCandidateAttempt, validatorMissionAdmission } from "../lib/validatorHandoff";
 import { persistPolicyV2Evaluation } from "../lib/policyV2EvaluationPersistence";
 import {
   candidateHygieneDefects,
@@ -2916,6 +2917,13 @@ export async function verifyAcceptedCandidateHandler(ctx: MutationCtx, args: {
     || !validator.verificationContractDigest) {
     throw new Error("The validator has no enforced frozen verification contract.");
   }
+  if (serviceActorId) {
+    // Automation may only start a validator that is fully frozen and Mission-admissible; the human path keeps its
+    // own (approval-bearing) checks. Re-checked here, inside the transaction, never trusting the discovery query.
+    if (!validator.changeBudget) throw new Error("The validator has no frozen change budget.");
+    const admission = await validatorMissionAdmission(ctx.db, validator, validator.missionId ? await ctx.db.get(validator.missionId) : null);
+    if (!admission.ok) throw new Error(`Mission WorkOrder is not dispatchable (${admission.reason})`);
+  }
   if (predecessor.missionId !== validator.missionId || predecessor.tenantId !== validator.tenantId
     || predecessor.projectId !== validator.projectId || predecessor.repositoryId !== validator.repositoryId) {
     throw new Error("The predecessor is outside the validator's Mission, workspace and repository.");
@@ -2925,13 +2933,7 @@ export async function verifyAcceptedCandidateHandler(ctx: MutationCtx, args: {
   }
   const predecessorAttempts = await ctx.db.query("workflowRuns")
     .withIndex("by_work_order", (q: any) => q.eq("workOrderId", predecessor._id)).collect();
-  const source = predecessorAttempts
-    .filter((attempt: any) => attempt.attemptPurpose === "IMPLEMENTATION" && attempt.status === "COMPLETED"
-      && attempt.headSha === args.expectedCandidateSha
-      && attempt.workOrderRevisionNumber === predecessor.acceptedRevisionNumber
-      && attempt.verificationSubject?.kind === "GIT_CANDIDATE")
-    .sort((left: any, right: any) => (right.candidateReadyAt ?? 0) - (left.candidateReadyAt ?? 0)
-      || right.startedAt - left.startedAt || String(right._id).localeCompare(String(left._id)))[0];
+  const source = selectAcceptedCandidateAttempt(predecessorAttempts, predecessor.acceptedRevisionNumber, args.expectedCandidateSha);
   if (!source) throw new Error("The expected sha is not the exact accepted candidate of the predecessor WorkOrder.");
   const subject = source.verificationSubject as any;
   if (subject.version !== 2) {
@@ -2979,6 +2981,17 @@ export const verifyAcceptedCandidateServiceInternal = internalMutation({
   },
   handler: async (ctx, { serviceActorId, ...args }) =>
     verifyAcceptedCandidateHandler(ctx, args, schedulePolicyV2VerificationAttempt, serviceActorId),
+});
+
+/** Read-only discovery for the orchestration server's validator handoff dispatcher (service-authenticated through
+ * `serviceCommands:listValidatorHandoffs`). It decides nothing: `verifyAcceptedCandidateServiceInternal` re-checks. */
+export const listValidatorHandoffsInternal = internalQuery({
+  args: {
+    projectId: v.id("projects"),
+    repositoryId: v.id("workspaceRepositories"),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => discoverValidatorHandoffs(ctx.db, args),
 });
 
 export const retryVerification = mutation({
