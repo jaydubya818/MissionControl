@@ -10,6 +10,7 @@ export type ServiceCapability =
   | "github.installation.bind"
   | "github.pr-evidence.ingest"
   | "workorders.dispatch"
+  | "verification.adopt-candidate"
   | "receipts.ingest"
   | "attempts.claim"
   | "attempts.renew"

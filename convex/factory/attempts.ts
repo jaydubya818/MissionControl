@@ -2893,7 +2893,10 @@ export const verifyAcceptedCandidate = mutation({
  * predecessor is never mutated. */
 export async function verifyAcceptedCandidateHandler(ctx: MutationCtx, args: {
   workOrderId: Id<"workOrders">; predecessorWorkOrderId: Id<"workOrders">; expectedCandidateSha: string; reason: string;
-}, scheduleVerification: typeof schedulePolicyV2VerificationAttempt = schedulePolicyV2VerificationAttempt) {
+}, scheduleVerification: typeof schedulePolicyV2VerificationAttempt = schedulePolicyV2VerificationAttempt,
+  /** Set only by the signed `verification.adopt-candidate` service command. A service may START verification of
+   * an already human-accepted candidate; it never accepts, approves or publishes anything. */
+  serviceActorId?: string) {
   const reason = args.reason.trim();
   if (reason.length < 10 || reason.length > 1_000) {
     throw new Error("Validator verification requires a reason between 10 and 1,000 characters.");
@@ -2902,10 +2905,10 @@ export async function verifyAcceptedCandidateHandler(ctx: MutationCtx, args: {
   if (!validator || !validator.projectId || !validator.tenantId || !predecessor) {
     throw new Error("WorkOrder is unavailable or unauthorized.");
   }
-  const access = await requireWorkspaceAccess(ctx, validator.tenantId, validator.projectId, {
+  const access = serviceActorId ? null : await requireWorkspaceAccess(ctx, validator.tenantId, validator.projectId, {
     permission: COMPANY_PERMISSIONS.DISPATCH_WORK,
   });
-  assertAuthorizedDeliveryRecord(access, validator);
+  if (access) assertAuthorizedDeliveryRecord(access, validator);
   if (validator.missionRole !== "VALIDATOR" || !validator.missionId) {
     throw new Error("Only a Mission validator WorkOrder can verify a predecessor candidate.");
   }
@@ -2934,7 +2937,9 @@ export async function verifyAcceptedCandidateHandler(ctx: MutationCtx, args: {
   if (subject.version !== 2) {
     throw new Error("Validator verification requires a version-2 Git candidate subject.");
   }
-  const actorId = access.membership.operatorId ? String(access.membership.operatorId) : "demo:company-administrator";
+  const actorId = serviceActorId
+    ? serviceActorId
+    : access!.membership.operatorId ? String(access!.membership.operatorId) : "demo:company-administrator";
   const attempts = await ctx.db.query("workflowRuns")
     .withIndex("by_work_order", (q: any) => q.eq("workOrderId", validator._id)).collect();
   let adopted: any = attempts.find((attempt: any) => attempt.metadata?.validatorCandidateAdoption?.predecessorAttemptId === source._id
@@ -2956,13 +2961,25 @@ export async function verifyAcceptedCandidateHandler(ctx: MutationCtx, args: {
     adopted = await ctx.db.get(adoptionId);
     if (!adopted) throw new Error("Candidate adoption was not durably created.");
     await insertEvent(ctx, adopted, { idempotencyKey: `validator-candidate-adoption:${String(source._id)}:${String(adoptionId)}`,
-      eventType: "CANDIDATE_READY", workflowStep: "candidate-adoption", actor: `human:${actorId}`,
+      eventType: "CANDIDATE_READY", workflowStep: "candidate-adoption", actor: serviceActorId ? actorId : `human:${actorId}`,
       status: "COMPLETED", startedAt: now, endedAt: now, commandSummary: reason,
       metadata: { predecessorAttemptId: source._id, predecessorWorkOrderId: predecessor._id,
         candidateSha: source.headSha, treeSha: source.treeSha, sourceRevision: source.executionBaseSha, executorReplay: false } });
   }
   return await scheduleVerification(ctx, validator, adopted);
 }
+
+export const verifyAcceptedCandidateServiceInternal = internalMutation({
+  args: {
+    workOrderId: v.id("workOrders"),
+    predecessorWorkOrderId: v.id("workOrders"),
+    expectedCandidateSha: v.string(),
+    reason: v.string(),
+    serviceActorId: v.string(),
+  },
+  handler: async (ctx, { serviceActorId, ...args }) =>
+    verifyAcceptedCandidateHandler(ctx, args, schedulePolicyV2VerificationAttempt, serviceActorId),
+});
 
 export const retryVerification = mutation({
   args: {

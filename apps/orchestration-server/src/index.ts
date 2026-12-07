@@ -797,6 +797,37 @@ app.post("/agents/stop", async (c) => {
 });
 
 // Authoritative work-order dispatch path for orchestration consumers
+// Starts the validator's own frozen verification against the exact, already human-accepted candidate of its
+// predecessor. Signed service command; it cannot accept, approve or publish.
+app.post("/workorders/:workOrderId/verify-candidate", async (c) => {
+  try {
+    const workOrderId = c.req.param("workOrderId");
+    const body = await c.req.json().catch(() => ({}));
+    if (!body.projectId || !body.repositoryId || !body.factoryDefinitionVersionId
+      || !body.predecessorWorkOrderId || !body.expectedCandidateSha || !body.reason) {
+      return c.json({ error: "projectId, repositoryId, factoryDefinitionVersionId, predecessorWorkOrderId, expectedCandidateSha and reason are required" }, 400);
+    }
+    const command = createSignedServiceCommand({
+      capability: "verification.adopt-candidate",
+      projectId: body.projectId,
+      repositoryId: body.repositoryId,
+      commandId: body.commandId,
+      payload: {
+        workOrderId,
+        factoryDefinitionVersionId: body.factoryDefinitionVersionId,
+        predecessorWorkOrderId: body.predecessorWorkOrderId,
+        expectedCandidateSha: body.expectedCandidateSha,
+        reason: body.reason,
+      },
+    });
+    const result = await client.action(ConvexActions.serviceCommands.verifyAcceptedCandidate as any, command);
+    factoryAttemptWorker.wake();
+    return c.json({ success: true, result });
+  } catch (error) {
+    return c.json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500);
+  }
+});
+
 app.post("/workorders/:workOrderId/dispatch", async (c) => {
   try {
     const workOrderId = c.req.param("workOrderId");

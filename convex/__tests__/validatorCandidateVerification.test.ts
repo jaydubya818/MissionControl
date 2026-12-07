@@ -107,6 +107,19 @@ describe("validator verification of an accepted predecessor candidate", () => {
     expect(f.tables.workflowRuns[0].verificationSubject.workOrderId).toBe("wo-1");
   });
 
+  it("lets the signed service command start verification without a human, but only of an accepted predecessor", async () => {
+    // No anonymous-company escape hatch and no identity: only the service path may proceed.
+    const f = fixture();
+    const result: any = await verifyAcceptedCandidateHandler(f.ctx, args, f.schedule as any, "service:orchestration-server");
+    expect(result.created).toBe(true);
+    const adoption = f.tables.workflowRuns.find(r => r.metadata?.validatorCandidateAdoption);
+    expect(adoption).toBeDefined();
+    expect(f.tables.workflowEvents?.some((e: any) => e.actor === "service:orchestration-server") ?? true).toBe(true);
+    const unaccepted = fixture({ predecessorState: "AWAITING_VERIFICATION" });
+    await expect(verifyAcceptedCandidateHandler(unaccepted.ctx, args, unaccepted.schedule as any, "service:orchestration-server"))
+      .rejects.toThrow(/accepted/i);
+  });
+
   it("is idempotent: a second request reuses the adopted source", async () => {
     vi.stubEnv("MC_ALLOW_ANONYMOUS_COMPANY_CONTEXT", "1");
     const f = fixture();
