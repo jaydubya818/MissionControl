@@ -21,6 +21,7 @@ function enforcedAnonymousCtx(order: Record<string, unknown>) {
       query: () => query,
       patch: async () => {},
       insert: async () => "new-id",
+      normalizeId: () => null,
     },
   };
 }
