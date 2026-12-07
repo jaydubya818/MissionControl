@@ -10,6 +10,7 @@ const PUBLIC_BUILDERS = new Map([
   ["contributorMutation", "mutation"],
   ["reviewerMutation", "mutation"],
   ["serviceAttemptAction", "action"],
+  ["serviceCommandAction", "action"],
   ["sofieApplicationAction", "action"],
 ]);
 const VERSION_FILE = "convex/lib/runtimeContract.ts";
