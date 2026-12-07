@@ -5773,6 +5773,13 @@ export async function requestWorkOrderRevisionHandler(
     if (impact.changedFields.length === 0) {
       throw new Error("Revision request must change at least one tracked field");
     }
+    // Pre-approval gate: applying a revision validates its specification and throws, so an unappliable revision
+    // (for example an enforced verification contract without a change budget) used to reach the human queue and
+    // fail only when approved, costing a superseding revision. Refuse it at filing time instead.
+    const filedSpecification = validateWorkOrderSpecification(nextSnapshot);
+    if (!filedSpecification.valid) {
+      throw new Error(`WorkOrder revision specification is invalid and cannot be filed for approval (${filedSpecification.issues.join("; ")})`);
+    }
     // A service may only ask. A revision that would apply without approval would let it approve itself.
     if (serviceActorId && impact.materiality === "NO_ACTION") {
       throw new Error("A service cannot file a revision that takes effect without human approval.");
