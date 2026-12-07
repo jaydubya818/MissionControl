@@ -1104,6 +1104,37 @@ export const verifyAcceptedCandidate = serviceCommandAction({
   },
 });
 
+/** Read-only: which READY validator WorkOrders of one repository may have their verification started by the service
+ * right now (see convex/lib/validatorHandoff.ts). Signed and repository-scoped like the planning claim; it grants
+ * nothing, `verifyAcceptedCandidate` re-validates every condition when it executes. */
+export const listValidatorHandoffs = serviceCommandAction({
+  args: { envelope, payloadJson: v.string() },
+  handler: async (ctx, args): Promise<any> => {
+    const payload = await authorize(ctx, args.envelope, args.payloadJson, "verification.list-handoffs");
+    const scope = await ctx.runQuery(internal.serviceCommands.resolveRepositoryScope, {
+      projectId: payload.projectId,
+      repositoryId: payload.repositoryId,
+    });
+    const receipt = await claimScoped(ctx, args.envelope, scope);
+    try {
+      const result = await ctx.runQuery(internal.factory.attempts.listValidatorHandoffsInternal, {
+        projectId: payload.projectId,
+        repositoryId: payload.repositoryId,
+        limit: payload.limit,
+      });
+      await ctx.runMutation(internal.serviceCommands.complete, {
+        receiptId: receipt.receiptId,
+        status: "SUCCEEDED",
+        resultReference: `${result.eligible.length} eligible`,
+      });
+      return result;
+    } catch (error) {
+      await fail(ctx, receipt.receiptId, error);
+      throw error;
+    }
+  },
+});
+
 export const requestWorkOrderRevision = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
