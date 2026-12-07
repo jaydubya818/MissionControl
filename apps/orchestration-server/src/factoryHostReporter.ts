@@ -81,9 +81,12 @@ export function factorySandboxCapabilities(options: {
   ];
 }
 
+const ROUTE_HEALTH_REPORT_MS = 30 * 60_000;
+
 export class FactoryHostReporter {
   private timer: ReturnType<typeof setInterval> | null = null;
   private reporting = false;
+  private lastRouteHealthAt = 0;
 
   constructor(
     private readonly client: ConvexHttpClient,
@@ -92,7 +95,7 @@ export class FactoryHostReporter {
 
   async start() {
     if (this.timer) return;
-    const intervalMs = Math.max(30_000, this.config.intervalMs ?? 60_000);
+    const intervalMs = Math.max(30_000, this.config.intervalMs ?? 300_000);
     const report = () => void this.report().catch((error) => this.config.onError?.(error));
     this.timer = setInterval(report, intervalMs);
     try {
@@ -176,7 +179,11 @@ export class FactoryHostReporter {
         ConvexActions.serviceCommands.reportFactoryHost as any,
         hostCommand,
       );
-      for (const binding of this.config.factoryVersionBindings ?? []) {
+      // The route report is a constant HEALTHY attestation of an unchanged binding, so it is repeated
+      // rarely (30 minutes) instead of on every host report: four bindings cost about 20 Convex calls each time.
+      const reportRoutes = now - this.lastRouteHealthAt >= ROUTE_HEALTH_REPORT_MS;
+      if (reportRoutes) this.lastRouteHealthAt = now;
+      for (const binding of reportRoutes ? this.config.factoryVersionBindings ?? [] : []) {
         if (binding.executionBackend === "isolated-container") continue;
         const command = createSignedServiceCommand({
           capability: "models.report-exact-route-health",

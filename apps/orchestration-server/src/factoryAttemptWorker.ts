@@ -1,3 +1,4 @@
+import { IdlePollGate, idleMaxMs } from "./idlePollGate";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { DOCKER_BEDROCK_CANDIDATE_IDENTITY } from "./dockerBedrockIdentity.js";
@@ -297,6 +298,7 @@ export class FactoryAttemptWorker {
   private readonly pendingClaims = new Map<string, { leaseId: string; sentAt: number }>();
   private readonly activeTasks = new Set<Promise<void>>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly idleGate: IdlePollGate;
   private polling = false;
   private stopped = false;
   private completedCount = 0;
@@ -320,6 +322,7 @@ export class FactoryAttemptWorker {
     this.adapters = adapters instanceof HarnessAdapterRegistry
       ? adapters
       : new HarnessAdapterRegistry([adapters]);
+    this.idleGate = new IdlePollGate(this.pollIntervalMs, idleMaxMs(process.env.FACTORY_IDLE_POLL_MAX_MS));
     if (this.enabled && this.adapters.registrations().length === 0) {
       throw new Error("Factory execution is enabled, but no harness adapters were explicitly configured.");
     }
@@ -327,8 +330,13 @@ export class FactoryAttemptWorker {
 
   start() {
     if (!this.enabled || this.pollTimer || this.stopped) return;
-    this.pollTimer = setInterval(() => void this.tick(), this.pollIntervalMs);
+    this.pollTimer = setInterval(() => { if (this.idleGate.due()) void this.tick(); }, this.pollIntervalMs);
     void this.tick();
+  }
+
+  /** Poll on the next timer tick instead of waiting out an idle backoff (a dispatch just happened). */
+  wake() {
+    this.idleGate.wake();
   }
 
   async stop() {
@@ -363,6 +371,7 @@ export class FactoryAttemptWorker {
     if (!this.enabled || this.polling || this.stopped) return;
     this.polling = true;
     this.lastPollAt = Date.now();
+    let hadWork = false;
     try {
       await this.replayOfflineResponses();
       await this.reconcileOrphans();
@@ -370,6 +379,7 @@ export class FactoryAttemptWorker {
         this.client.query(ConvexQueries.workflowRuns.list as any, factoryRunQueryArgs("PENDING", this.scope)),
         this.client.query(ConvexQueries.workflowRuns.list as any, factoryRunQueryArgs("RUNNING", this.scope)),
       ]) as [any[], any[]];
+      hadWork = pending.length + running.length > 0 || this.active.size > 0;
       for (const run of [...pending, ...running]) {
         if (this.stopped || this.active.size >= (this.identity?.maxConcurrentRuns ?? 1)) break;
         const executionBackend = manifestExecutionBackend(run?.executionManifest);
@@ -405,6 +415,7 @@ export class FactoryAttemptWorker {
       this.lastError = safeError(error);
       console.error(`[factory-worker] Poll failed: ${this.lastError}`);
     } finally {
+      this.idleGate.record(hadWork);
       this.polling = false;
     }
   }

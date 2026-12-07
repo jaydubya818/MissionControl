@@ -1,3 +1,4 @@
+import { IdlePollGate, idleMaxMs } from "./idlePollGate";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ConvexHttpClient } from "convex/browser";
@@ -59,6 +60,7 @@ export interface MissionPlanningWorkerStatus {
 
 export class MissionPlanningWorker {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly idleGate: IdlePollGate;
   private active: { runId: string; controller: AbortController; task: Promise<void> } | null = null;
   private stopped = false;
   private polling = false;
@@ -75,12 +77,19 @@ export class MissionPlanningWorker {
     private readonly identity: MissionPlanningWorkerIdentity | undefined,
     private readonly pollIntervalMs = boundedInteger(process.env.MISSION_PLANNING_POLL_MS, 5_000, 300_000, 15_000),
     private readonly tryAcquireSharedSlot?: () => (() => void) | null,
-  ) {}
+  ) {
+    this.idleGate = new IdlePollGate(this.pollIntervalMs, idleMaxMs(process.env.FACTORY_IDLE_POLL_MAX_MS));
+  }
 
   start() {
     if (!this.enabled || !this.scope || !this.identity || this.pollTimer || this.stopped) return;
-    this.pollTimer = setInterval(() => void this.tick(), this.pollIntervalMs);
+    this.pollTimer = setInterval(() => { if (this.idleGate.due()) void this.tick(); }, this.pollIntervalMs);
     void this.tick();
+  }
+
+  /** Poll on the next timer tick instead of waiting out an idle backoff (a dispatch just happened). */
+  wake() {
+    this.idleGate.wake();
   }
 
   async stop() {
@@ -112,6 +121,7 @@ export class MissionPlanningWorker {
       return;
     }
     let slotTransferred = false;
+    let hadWork = false;
     try {
       const leaseId = randomUUID();
       const claim = await this.command("claimMissionPlanningRun", "planning.claim", {
@@ -123,6 +133,7 @@ export class MissionPlanningWorker {
         leaseDurationMs: PLANNING_LEASE_MS,
       });
       if (!claim?.claimed || !claim.run) return;
+      hadWork = true;
       const controller = new AbortController();
       const task = this.execute(claim.run, claim.host, leaseId, controller)
         .catch((error) => {
@@ -141,6 +152,7 @@ export class MissionPlanningWorker {
       console.error(`[planning-worker] Poll failed: ${this.lastError}`);
     } finally {
       if (!slotTransferred) releaseSharedSlot?.();
+      this.idleGate.record(hadWork);
       this.polling = false;
     }
   }
