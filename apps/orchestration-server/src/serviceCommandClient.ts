@@ -11,6 +11,7 @@ export type ServiceCapability =
   | "github.pr-evidence.ingest"
   | "workorders.dispatch"
   | "verification.adopt-candidate"
+  | "workorders.request-revision"
   | "receipts.ingest"
   | "attempts.claim"
   | "attempts.renew"

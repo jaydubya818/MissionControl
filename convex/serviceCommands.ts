@@ -1104,6 +1104,37 @@ export const verifyAcceptedCandidate = serviceCommandAction({
   },
 });
 
+export const requestWorkOrderRevision = serviceCommandAction({
+  args: { envelope, payloadJson: v.string() },
+  handler: async (ctx, args): Promise<any> => {
+    const payload = await authorize(ctx, args.envelope, args.payloadJson, "workorders.request-revision");
+    const scope = await ctx.runQuery(internal.serviceCommands.resolveWorkOrderScope, {
+      workOrderId: payload.workOrderId,
+      factoryDefinitionVersionId: payload.factoryDefinitionVersionId,
+    });
+    const receipt = await claimScoped(ctx, args.envelope, scope);
+    try {
+      const result = await ctx.runMutation(internal.workOrders.requestWorkOrderRevisionServiceInternal, {
+        workOrderId: payload.workOrderId,
+        idempotencyKey: payload.idempotencyKey,
+        patch: payload.patch,
+        changeSummary: payload.changeSummary,
+        reason: payload.reason,
+        serviceActorId: `service:${args.envelope.serviceId}`,
+      });
+      await ctx.runMutation(internal.serviceCommands.complete, {
+        receiptId: receipt.receiptId,
+        status: "SUCCEEDED",
+        resultReference: result?.revision?._id ? String(result.revision._id) : undefined,
+      });
+      return result;
+    } catch (error) {
+      await fail(ctx, receipt.receiptId, error);
+      throw error;
+    }
+  },
+});
+
 export const claimMissionPlanningRun = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {

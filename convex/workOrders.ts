@@ -5703,8 +5703,10 @@ export const accept = mutation({
   },
 });
 
-export const requestWorkOrderRevision = mutation({
-  args: {
+const SERVICE_REVISION_PATCH_FIELDS = ["verificationContract", "metadata"];
+
+const requestWorkOrderRevisionArgs = {
+
     workOrderId: v.id("workOrders"),
     idempotencyKey: v.string(),
     patch: revisionPatch,
@@ -5714,12 +5716,36 @@ export const requestWorkOrderRevision = mutation({
     impactedAcceptanceCriteria: v.optional(v.array(v.string())),
     impactedApprovalTypes: v.optional(v.array(v.string())),
     metadata: v.optional(v.any()),
-  },
-  handler: async (ctx, args) => {
+};
+
+export const requestWorkOrderRevision = mutation({
+  args: requestWorkOrderRevisionArgs,
+  handler: async (ctx, args) => requestWorkOrderRevisionHandler(ctx, args),
+});
+
+/** Signed `workorders.request-revision` service command. It can only FILE a revision for human approval
+ * (verificationContract/metadata, never auto-applied); approval stays with an authenticated human. */
+export const requestWorkOrderRevisionServiceInternal = internalMutation({
+  args: { ...requestWorkOrderRevisionArgs, serviceActorId: v.string() },
+  handler: async (ctx, { serviceActorId, ...args }) => requestWorkOrderRevisionHandler(ctx, args as any, serviceActorId),
+});
+
+export async function requestWorkOrderRevisionHandler(
+  ctx: MutationCtx,
+  args: { workOrderId: Id<"workOrders">; idempotencyKey: string; patch: any; changeSummary: string; reason: string;
+    requestedBy?: string; impactedAcceptanceCriteria?: string[]; impactedApprovalTypes?: string[]; metadata?: any },
+  serviceActorId?: string,
+) {
     const workOrder = await ctx.db.get(args.workOrderId);
     if (!workOrder) throw new Error("WorkOrder not found");
-    const deliveryAccess = await requireAuthorizedDeliveryScope(ctx, workOrder.projectId, COMPANY_PERMISSIONS.UPDATE_DELIVERY);
-    assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
+    if (serviceActorId) {
+      const disallowed = Object.keys(args.patch as object).filter((key) => !SERVICE_REVISION_PATCH_FIELDS.includes(key));
+      if (disallowed.length) throw new Error(`A service may only request revisions of ${SERVICE_REVISION_PATCH_FIELDS.join(", ")} (not ${disallowed.join(", ")}).`);
+    } else {
+      const deliveryAccess = await requireAuthorizedDeliveryScope(ctx, workOrder.projectId, COMPANY_PERMISSIONS.UPDATE_DELIVERY);
+      assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
+    }
+    const requestedBy = serviceActorId ?? args.requestedBy;
     const existing = await ctx.db
       .query("workOrderRevisions")
       .withIndex("by_idempotency", (q) => q.eq("idempotencyKey", args.idempotencyKey))
@@ -5746,6 +5772,10 @@ export const requestWorkOrderRevision = mutation({
     });
     if (impact.changedFields.length === 0) {
       throw new Error("Revision request must change at least one tracked field");
+    }
+    // A service may only ask. A revision that would apply without approval would let it approve itself.
+    if (serviceActorId && impact.materiality === "NO_ACTION") {
+      throw new Error("A service cannot file a revision that takes effect without human approval.");
     }
 
     const receipts = await listVerificationReceiptsForWorkOrder(ctx, workOrder._id);
@@ -5776,8 +5806,8 @@ export const requestWorkOrderRevision = mutation({
       changedFields: impact.changedFields,
       changeSummary: args.changeSummary,
       reason: args.reason,
-      requestedBy: args.requestedBy,
-      approvedBy: impact.materiality === "NO_ACTION" ? args.requestedBy : undefined,
+      requestedBy,
+      approvedBy: impact.materiality === "NO_ACTION" ? requestedBy : undefined,
       createdAt: Date.now(),
       effectiveAt: impact.materiality === "NO_ACTION" ? Date.now() : undefined,
       riskReassessment: impact.riskReassessment,
@@ -5799,8 +5829,8 @@ export const requestWorkOrderRevision = mutation({
       projectId: workOrder.projectId,
       workOrderId: workOrder._id,
       eventType: "REVISION_REQUESTED",
-      actorType: "HUMAN",
-      actorId: args.requestedBy,
+      actorType: serviceActorId ? "SYSTEM" : "HUMAN",
+      actorId: requestedBy,
       summary: `Revision ${revisionNumber} requested`,
       idempotencyKey: `${args.idempotencyKey}:event`,
       metadata: { revisionId, changedFields: impact.changedFields, materiality: impact.materiality },
@@ -5810,13 +5840,12 @@ export const requestWorkOrderRevision = mutation({
       await applyRevisionToWorkOrder(ctx, {
         workOrder,
         revision: await ctx.db.get(revisionId),
-        approvedBy: args.requestedBy,
+        approvedBy: requestedBy,
       });
     }
 
     return { revision: await ctx.db.get(revisionId), created: true };
-  },
-});
+}
 
 export const approveWorkOrderRevision = mutation({
   args: {

@@ -828,6 +828,36 @@ app.post("/workorders/:workOrderId/verify-candidate", async (c) => {
   }
 });
 
+// Files a revision for HUMAN approval (verificationContract/metadata only; never takes effect on its own).
+app.post("/workorders/:workOrderId/revisions", async (c) => {
+  try {
+    const workOrderId = c.req.param("workOrderId");
+    const body = await c.req.json().catch(() => ({}));
+    if (!body.projectId || !body.repositoryId || !body.factoryDefinitionVersionId
+      || !body.idempotencyKey || !body.patch || !body.changeSummary || !body.reason) {
+      return c.json({ error: "projectId, repositoryId, factoryDefinitionVersionId, idempotencyKey, patch, changeSummary and reason are required" }, 400);
+    }
+    const command = createSignedServiceCommand({
+      capability: "workorders.request-revision",
+      projectId: body.projectId,
+      repositoryId: body.repositoryId,
+      commandId: body.commandId,
+      payload: {
+        workOrderId,
+        factoryDefinitionVersionId: body.factoryDefinitionVersionId,
+        idempotencyKey: body.idempotencyKey,
+        patch: body.patch,
+        changeSummary: body.changeSummary,
+        reason: body.reason,
+      },
+    });
+    const result = await client.action(ConvexActions.serviceCommands.requestWorkOrderRevision as any, command);
+    return c.json({ success: true, result });
+  } catch (error) {
+    return c.json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500);
+  }
+});
+
 app.post("/workorders/:workOrderId/dispatch", async (c) => {
   try {
     const workOrderId = c.req.param("workOrderId");
