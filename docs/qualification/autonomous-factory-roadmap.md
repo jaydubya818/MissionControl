@@ -365,3 +365,40 @@ candidate has been verified, delivered or accepted. Overall qualification:
 - Mission `ms7g9h8h…` (read-only inspection): created by the signed-in owner through
   the UI on 2026-12-04 12:34 PST as a corrective follow-up to `ms7xnvcg…`; plan r1
   approved 13:14; 2 READY WorkOrders, 0 runs. Not modified.
+
+
+## Session 5: restored orchestration, service dispatch, usage reduction (2026-12-07)
+
+### State reconciled
+- Mission `ms7g9h8hg3aqay0yaq4mf33dyn8ke2py` (existing; no duplicate). WO-001 `ys7wsyj49358xfqp0we24gmeks8kfqqj` produced candidate PR #1 in `jaydubya818/mc-qualification-todo` at head `19d7b5e6765db824633c20dcf564ef88d0a75461` (branch `mc/4gmeks8kfqqj-8ex76krc`); verification runs `xs7j1hh8…` and `xs7h0haa…` VERIFIED; publication path PUBLICATION_REQUESTED → PULL_REQUEST_CREATED → RUN_COMPLETED. `main` holds only the initial commit.
+- r18 was not filed: the old WO-001 (`ys7g2f7…`, 1–200 text) is REJECTED/superseded, and Mission specs and the new WOs already say 1–500. Nothing is stale to re-verify against.
+- WO-002 `ys7wa9degjt7rdxax8jcffxhz18kedtr` (independent read-only verifier) is READY. Dispatch is blocked by `predecessor-handoff-invalid` until a human accepts WO-001 (`workOrders.accept` needs an authenticated APPROVE-permission human). This gate is deliberate and was not bypassed.
+
+### Changes (all on `codex/mission-control-transcript-qualification`, PR #251)
+| Commit | Change |
+|---|---|
+| (env/launchd) | `ORCHESTRATION_API_TOKEN` generated into mode-600 `worker.env`; orchestration server supervised by LaunchAgent `com.missioncontrol.orchestration.qualification` (RunAtLoad, KeepAlive). Verified: /health 200; unauthenticated and wrong-token requests 401; correct token reaches Convex. |
+| 428c4e4 | `dispatchServiceInternal` no longer demands a human company membership. Only the service-authorized path skips the human checks; repository, code-scope, team, environment and host validation and the scope receipt still run. Public `dispatch` still refuses SYSTEM actors. Regression test `serviceDispatchAuthorization.test.ts`. |
+| 7abfdd7 | `IdlePollGate`: Attempt and Mission-planning polls back off 15 s → 60 s while idle, return to base on work, and wake on a dispatch through this server. Host heartbeat 60 s → 300 s. Route-health attestation every 30 min instead of every report. Lease renewal for running Attempts is unchanged. |
+| 864715b | Corrective-iteration off-by-one: `correctiveIterations` counts iterations already requested, so the gate is now inclusive (`missionIterationAuthorized`), used by both the dispatch path and the preflight at workOrders.ts. The final allowed iteration was previously undispatchable. |
+
+### Convex usage (adept-goldfish-756)
+- Cause of the 18 GB bandwidth: large per-call reads (`workOrders.get` ~2.5 MB × 3,496, readiness ~1.7 MB × 3,701, `tasks.listAll` ~146 KB × 8,210 in four days). Fixed by sibling PRs #263 and #266 (both merged).
+- Cause of idle call volume: three worker pollers. Baseline, idle, worker-attributable: ~84 calls/min (~121k/day, ~3.6M/month; plan limit 1M/month).
+- After 7abfdd7, idle, 15 consecutive minutes (08:16–08:30 PT): 13.8 calls/min (~20k/day, ~0.6M/month). Breakdown per minute: Attempt poll 2, planning claim 1 (+claimInternal), service-command claim/complete/resolveRepositoryScope ~2.2 each, sandbox reconcile 3, host report ~0.2.
+- Browser UIs (featureFlags, runtimeCompatibility, agents/tasks/approvals) add ~10–40 calls/min whenever a Mission Control tab is open; not part of the worker figure.
+- No plan upgrade and no second deployment. At ~0.6M/month the worker fits within 1M; an always-open UI plus active Attempts may not, which is the one fact to decide on later.
+
+### Shared-deployment hazard (not fixed here)
+Several worktrees (`ws-*`, `integrate-*`, `convex-io-262`, the main checkout) deploy to the same `adept-goldfish-756`. A deploy from this branch dropped indexes belonging to other branches (e.g. `factoryDelegationTrials.*`), and other branches' UIs log `Could not find public function for 'workOrders:listByMission'` and extra-field `projectId` validation errors. Only one branch's functions can be live at a time. Needs one owner or a deployment per branch, which counts as a new deployment and is therefore a human decision.
+
+### Intervention ledger (Dec 5–7)
+| Item | Needed human? | Now |
+|---|---|---|
+| Orchestration API token / restart | Authorization granted | Durable: token in worker.env, LaunchAgent restarts automatically |
+| Service dispatch rejected for lack of human company membership | No | Fixed (428c4e4) |
+| Convex plan limit disablement (Dec 5) | Waited on restore | Idle volume cut ~84%; sibling fixed the bandwidth |
+| Clerk browser session expired | Yes (credentials/CAPTCHA) | Not needed for machine paths; human UI actions remain |
+| WO-001 acceptance | Yes (governance) | Open |
+| PR #1 merge / publication | Yes (governance) | Open |
+| GitHub App private key exposed in transcript twice | Yes (rotate in GitHub) | Open |

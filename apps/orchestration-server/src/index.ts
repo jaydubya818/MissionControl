@@ -831,6 +831,8 @@ app.post("/workorders/:workOrderId/dispatch", async (c) => {
       },
     });
     const result = await client.action(ConvexActions.serviceCommands.dispatchWorkOrder as any, command);
+    factoryAttemptWorker.wake();
+    missionPlanningWorker.wake();
     if ((result as any)?.reason === "routing-exhausted") {
       return c.json(
         {
