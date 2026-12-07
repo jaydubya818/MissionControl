@@ -4042,7 +4042,7 @@ export const readiness = query({
         hasActiveMutatingWorkOrder: siblings.some((item) => item._id !== workOrder._id && item.isMutating && ["DISPATCHED", "IN_PROGRESS"].includes(item.state)),
         predecessorHandoffValid: Boolean(blueprint) && predecessors.every(Boolean),
         budgetRemaining: mission.budgetUsd === undefined || mission.spentUsd < mission.budgetUsd,
-        correctiveIterationsRemaining: mission.correctiveIterations < mission.maxCorrectiveIterations,
+        correctiveIterationsRemaining: missionIterationAuthorized(mission.correctiveIterations, mission.maxCorrectiveIterations),
       });
       check("mission-controls", "Mission dependencies, budget and recovery", gate.ok,
         gate.ok ? "Current Mission dispatch controls pass." : `Mission dispatch blocked: ${gate.reason}.`);
