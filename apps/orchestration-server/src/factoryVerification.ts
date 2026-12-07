@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   classifyAuthorityMutations,
@@ -47,6 +48,7 @@ export async function executeIndependentVerification(input: {
     new ChangeBudgetVerifier(),
     new NegativeConstraintVerifier(),
     new FactoryCommandVerifier(input.repositoryRoot),
+    new TodoAcceptanceBrowserVerifier(input.repositoryRoot),
   ]);
   return await engine.execute({
     workflowRunId: input.workflowRunId,
@@ -113,6 +115,68 @@ class FactoryCommandVerifier implements Verifier {
           : `Command failed${Number.isSafeInteger(error?.code) ? ` with exit ${error.code}` : ""}.`;
         return commandResult(check, startedAt, completedAt, timedOut ? "ERROR" : "FAIL", summary, output, command, context);
       }
+    } finally {
+      await rm(scratchHome, { recursive: true, force: true });
+    }
+  }
+}
+
+const TODO_ACCEPTANCE_VERIFIER_ID = "mc-todo-acceptance-browser/v1";
+/** Factory-owned entry point. It lives in this repository, never in the candidate, so the candidate cannot redefine acceptance. */
+const TODO_ACCEPTANCE_ENTRY = fileURLToPath(new URL("../../../scripts/acceptance/todo-verifier/verify-candidate.mjs", import.meta.url));
+
+/**
+ * Runs the frozen to-do acceptance contract (34 criteria) in a real browser against the
+ * exact candidate checkout. The check carries no candidate-authored command: the verifier
+ * is Factory code, the contract is digest-frozen in the WorkOrder, and PASS requires both
+ * a PASS verdict and CURRENT evidence bound to the candidate commit and artifact digest.
+ */
+class TodoAcceptanceBrowserVerifier implements Verifier {
+  readonly id = TODO_ACCEPTANCE_VERIFIER_ID;
+  readonly name = "Independent frozen to-do browser acceptance verifier";
+  constructor(private readonly repositoryRoot: string) {}
+
+  supports(check: VerificationCheckSpec) {
+    return check.verifierId === this.id && !check.command;
+  }
+
+  async execute(context: VerificationExecutionContext, check: VerificationCheckSpec): Promise<VerificationCheckResult> {
+    const startedAt = Date.now();
+    const scratchHome = await mkdtemp(join(tmpdir(), "mission-control-acceptance-"));
+    const base = { checkId: check.id, name: check.name, category: check.category, verifierId: this.id, mandatory: check.mandatory, acceptanceCriterionIds: check.acceptanceCriterionIds };
+    try {
+      let status: "PASS" | "FAIL" | "ERROR" = "PASS";
+      let output = "";
+      let summary = "Frozen acceptance contract verdict PASS with CURRENT evidence.";
+      try {
+        const result = await execFileAsync(process.execPath, [TODO_ACCEPTANCE_ENTRY], {
+          cwd: this.repositoryRoot,
+          env: sanitizedEnvironment(scratchHome),
+          timeout: 10 * 60_000,
+          maxBuffer: 8 * 1024 * 1024,
+          signal: context.signal,
+        });
+        output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`.trim();
+      } catch (error: any) {
+        output = `${error?.stdout ?? ""}\n${error?.stderr ?? ""}`.trim();
+        const timedOut = error?.killed || error?.signal === "SIGTERM";
+        status = timedOut || error?.code === 70 ? "ERROR" : "FAIL";
+        summary = timedOut ? "Acceptance verifier timed out." : `Acceptance verifier did not pass${Number.isSafeInteger(error?.code) ? ` (exit ${error.code})` : ""}.`;
+      }
+      const completedAt = Date.now();
+      const safeOutput = redact(output).slice(-20_000);
+      return {
+        ...base, status, summary, startedAt, completedAt, durationMs: Math.max(0, completedAt - startedAt),
+        violations: status === "PASS" ? [] : [summary],
+        evidence: [{
+          evidenceKey: `${check.id}:browser-acceptance`, category: check.evidenceCategory, result: status, summary,
+          acceptanceCriterionIds: check.acceptanceCriterionIds,
+          producer: { id: this.id, role: "INDEPENDENT_VERIFIER", independent: true, definitionAuthority: "INDEPENDENT" },
+          contentHash: `sha256:${createHash("sha256").update(output).digest("hex")}`,
+          metadata: { entry: "scripts/acceptance/todo-verifier/verify-candidate.mjs", output: safeOutput, outputTruncated: output.length > safeOutput.length, verifierHost: { platform: process.platform, architecture: process.arch, nodeVersion: process.version } },
+        }],
+        metadata: { verifier: this.id, policyDecision: "APPROVED" },
+      };
     } finally {
       await rm(scratchHome, { recursive: true, force: true });
     }

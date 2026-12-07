@@ -51,4 +51,26 @@ describe("Factory independent command verification", () => {
     expect(result.verdict).toBe("NOT_VERIFIED");
     expect(result.checks.find((check) => check.checkId === "command")).toMatchObject({ status: "FAIL", metadata: { commandDenied: true } });
   });
+  it("never passes the frozen to-do acceptance check against a candidate it cannot build and run", async () => {
+    const spec: any = specification();
+    spec.verificationContract.checks.push({
+      id: "todo-independent-browser-acceptance", name: "Independent browser acceptance", category: "ACCEPTANCE",
+      verifierId: "mc-todo-acceptance-browser/v1", mandatory: true, acceptanceCriterionIds: ["ac-1"], evidenceCategory: "BROWSER_RESULT",
+    });
+    const result = await execute(spec);
+    const acceptance = result.checks.find((check) => check.checkId === "todo-independent-browser-acceptance");
+    expect(acceptance).toBeDefined();
+    expect(acceptance!.status).not.toBe("PASS");
+    expect(acceptance!.evidence[0]).toMatchObject({ producer: { id: "mc-todo-acceptance-browser/v1", definitionAuthority: "INDEPENDENT" } });
+    expect(result.verdict).not.toBe("VERIFIED");
+  }, 60_000);
+
+  it("fails closed when a mandatory check names an unregistered verifier", async () => {
+    const spec: any = specification();
+    spec.verificationContract.checks.push({
+      id: "unknown", name: "Unknown verifier", category: "ACCEPTANCE", verifierId: "invented-verifier/v9",
+      mandatory: true, acceptanceCriterionIds: ["ac-1"], evidenceCategory: "BROWSER_RESULT",
+    });
+    expect((await execute(spec)).verdict).not.toBe("VERIFIED");
+  });
 });
