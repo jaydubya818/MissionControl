@@ -5703,7 +5703,7 @@ export const accept = mutation({
   },
 });
 
-const SERVICE_REVISION_PATCH_FIELDS = ["verificationContract", "metadata"];
+const SERVICE_REVISION_PATCH_FIELDS = ["verificationContract", "changeBudget", "metadata"];
 
 const requestWorkOrderRevisionArgs = {
 

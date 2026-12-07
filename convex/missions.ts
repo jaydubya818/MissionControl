@@ -1350,6 +1350,13 @@ export const approvePlan = mutation({
         rollbackApproach: plan.rollbackApproach,
         codeScopes,
         spec: specLineage?.spec.content,
+        allBlueprints: plan.workOrderBlueprints.map((candidate: any) => ({
+          ...candidate,
+          priority: candidate.priority ?? 3,
+          riskLevel: candidate.riskLevel ?? "MEDIUM",
+          constraints: candidate.constraints ?? [],
+          requiredApprovals: candidate.requiredApprovals ?? [],
+        })),
       });
       const result = await createWorkOrderRecord(ctx, {
         projectId: args.projectId,

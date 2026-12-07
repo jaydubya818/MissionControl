@@ -405,6 +405,17 @@ function candidatePlanIssues(plan: any, inputSnapshot: any) {
   const covered = new Set<string>();
   for (const blueprint of plan.workOrderBlueprints) {
     if (blueprint.role === "VALIDATOR" && (blueprint.isMutating || blueprint.dependsOnBlueprintIds.length === 0)) issues.push(`validator-invalid:${blueprint.id}`);
+    if (blueprint.role === "VALIDATOR") {
+      // A validator's frozen verification contract is derived from the approved
+      // verifier of the mutating WorkOrder it depends on; without one, or without a
+      // cost estimate for route admission, the plan must be repaired before release.
+      const hasVerifierSource = blueprint.dependsOnBlueprintIds.some((dependency: string) => {
+        const target = plan.workOrderBlueprints.find((item: any) => item.id === dependency);
+        return Boolean(target?.isMutating && target.implementationPolicy?.independentVerification);
+      });
+      if (!hasVerifierSource) issues.push(`validator-verifier-source-missing:${blueprint.id}`);
+      if (blueprint.estimatedCostUsd === null || blueprint.estimatedCostUsd === undefined) issues.push(`validator-cost-missing:${blueprint.id}`);
+    }
     if (blueprint.isMutating && (!blueprint.branchStrategy || !blueprint.implementationPolicy?.allowedCommands.length || !blueprint.implementationPolicy.independentVerification)) issues.push(`mutation-policy-invalid:${blueprint.id}`);
     if (!blueprint.assertionIds.length || blueprint.assertionIds.some((id: string) => !assertionSet.has(id))) issues.push(`assertion-link-invalid:${blueprint.id}`);
     blueprint.assertionIds.forEach((id: string) => covered.add(id));
