@@ -1,0 +1,97 @@
+{
+  "schema": "continuous-improvement-ledger/v1",
+  "recordedAt": "2026-12-07",
+  "note": "Defects found during the Mission Control qualification. Machine-readable source for scripts/qualification/file-improvement-candidates.mjs. Evidence is commits and tests; measured values are labelled as measurements.",
+  "entries": [
+    {
+      "id": "service-dispatch-authorization",
+      "title": "Service-authorized dispatch required a human company membership",
+      "kind": "VERIFIER", "candidateType": "MODIFY_GATE", "risk": "HIGH", "estimatedEffort": "SMALL",
+      "status": "FIXED",
+      "problem": "dispatchServiceInternal demanded a human company membership, so a signed service command could not dispatch WorkOrders.",
+      "fix": "Only the service-authorized path skips human checks; repository, code-scope, team, environment, host validation and the scope receipt still run; public dispatch still refuses SYSTEM actors.",
+      "evidence": { "commits": ["428c4e4"], "tests": ["convex/__tests__/serviceDispatchAuthorization.test.ts"], "docs": ["docs/qualification/autonomous-factory-roadmap.md#session-5"] },
+      "remainingGap": "None recorded."
+    },
+    {
+      "id": "corrective-iteration-off-by-one",
+      "title": "Final allowed corrective iteration could never dispatch",
+      "kind": "VERIFIER", "candidateType": "MODIFY_GATE", "risk": "MEDIUM", "estimatedEffort": "SMALL",
+      "status": "FIXED",
+      "problem": "requestCorrectiveWork increments correctiveIterations but dispatch required correctiveIterations < max, so iteration N of N was refused; operators had to raise the cap with an audited workaround.",
+      "fix": "missionIterationAuthorized is inclusive and used by both dispatch and the preflight.",
+      "evidence": { "commits": ["864715b"], "tests": ["convex/__tests__/missionGovernance.test.ts"], "docs": ["docs/qualification/autonomous-factory-roadmap.md#session-4"] },
+      "remainingGap": "The cap-raise workaround (raiseCorrectiveIterationCap) stays audited and unchanged by design."
+    },
+    {
+      "id": "excessive-idle-polling",
+      "title": "Idle workers exhausted the Convex call budget",
+      "kind": "MAINTENANCE", "candidateType": "CHANGE_RETRY_POLICY", "risk": "LOW", "estimatedEffort": "SMALL",
+      "status": "FIXED",
+      "problem": "Three pollers produced about 84 calls/min idle (about 3.6M/month against a 1M/month plan limit).",
+      "fix": "IdlePollGate backs Attempt and planning polls off 15 s to 60 s while idle and wakes on dispatch; host heartbeat 60 s to 300 s; route-health attestation every 30 min.",
+      "evidence": { "commits": ["7abfdd7"], "tests": ["apps/orchestration-server/src/__tests__/idlePollGate.test.ts"], "measurements": ["Idle worker-attributable calls 84/min before, 13.8/min after over 15 minutes (roadmap Session 5; measured on adept-goldfish-756, not a repository test)"] },
+      "remainingGap": "Browser UIs add 10-40 calls/min per open tab; an always-open UI plus active Attempts may exceed 1M/month. Plan decision is the owner's."
+    },
+    {
+      "id": "shared-deployment-collision",
+      "title": "Divergent branches deployed to one shared Convex deployment",
+      "kind": "MAINTENANCE", "candidateType": "ADD_DETERMINISTIC_GATE", "risk": "HIGH", "estimatedEffort": "MEDIUM",
+      "status": "MITIGATED",
+      "problem": "Deploys from several worktrees removed each other's indexes and functions on adept-goldfish-756.",
+      "fix": "One owner, one integration line, one guarded deploy script, written rules.",
+      "evidence": { "commits": ["e1567f5", "37ef0a1"], "docs": ["docs/operations/qualification-deployment-ownership.md"] },
+      "remainingGap": "Enforcement is procedural plus a script; nothing prevents a direct convex deploy from another checkout. Candidate: a deployment-side check of the deployed revision against the integration SHA."
+    },
+    {
+      "id": "human-dependent-verification-handoff",
+      "title": "Verification of an accepted candidate depended on a human handoff",
+      "kind": "VERIFIER", "candidateType": "ADD_DETERMINISTIC_GATE", "risk": "MEDIUM", "estimatedEffort": "MEDIUM",
+      "status": "IN_PROGRESS",
+      "problem": "WO-002 (independent verifier) could not dispatch until a human accepted WO-001 (predecessor-handoff-invalid).",
+      "fix": "A validator dispatcher (signed service command starts VALIDATOR verification of an accepted candidate) is landing from another session.",
+      "evidence": { "commits": ["375a004", "00634bb"], "tests": ["convex/__tests__/validatorCandidateVerification.test.ts"] },
+      "remainingGap": "No live end-to-end validator run is recorded. Human acceptance of WO-001 stays a deliberate gate and is not bypassed."
+    },
+    {
+      "id": "planner-validators-without-verification-contract",
+      "title": "Planner emitted verification WorkOrders without a frozen verification contract",
+      "kind": "VERIFIER", "candidateType": "ADD_DETERMINISTIC_GATE", "risk": "MEDIUM", "estimatedEffort": "SMALL",
+      "status": "FIXED",
+      "problem": "Plans could contain validator WorkOrders with no frozen contract, producing WorkOrders that could not verify anything.",
+      "fix": "Verification WorkOrders cannot be planned or released without a frozen contract.",
+      "evidence": { "commits": ["b4ccca7"], "tests": ["apps/orchestration-server/src/__tests__/missionPlanningContract.test.ts", "convex/__tests__/missionPlan.test.ts", "convex/__tests__/missionWorkOrderContract.test.ts"] },
+      "remainingGap": "None recorded."
+    },
+    {
+      "id": "worker-persistence-across-mac-restarts",
+      "title": "Worker survives only while the Mac is up and signed in",
+      "kind": "MAINTENANCE", "candidateType": "CHANGE_TOOL_CONFIG", "risk": "MEDIUM", "estimatedEffort": "MEDIUM",
+      "status": "PARTIAL",
+      "problem": "The orchestration worker runs under a per-user LaunchAgent on one laptop; a laptop restart, sleep or loss stops all factory work.",
+      "fix": "Mac: LaunchAgent with RunAtLoad and KeepAlive (configured on the machine, not versioned in the repository). Off the Mac: cloud worker spec, preflight, container definition and a local container test (this change).",
+      "evidence": { "commits": [], "tests": ["apps/orchestration-server/src/__tests__/cloudWorkerPreflight.test.ts", "infra/cloud-worker/local-container-test.sh"], "docs": ["docs/operations/cloud-worker-deployment.md"] },
+      "remainingGap": "No cloud host exists; Codex has no qualified linux digest, so a cloud worker cannot run Codex Attempts. A Mac reboot has not been tested end to end. The LaunchAgent plist is not versioned."
+    },
+    {
+      "id": "built-artifact-esm-import",
+      "title": "Built orchestration server could not start: extensionless import",
+      "kind": "VERIFIER", "candidateType": "ADD_DETERMINISTIC_GATE", "risk": "MEDIUM", "estimatedEffort": "SMALL",
+      "status": "FIXED",
+      "problem": "idlePollGate was imported without .js; the compiled ESM artifact failed with ERR_MODULE_NOT_FOUND while the tsx dev path hid it.",
+      "fix": "Imports use .js.",
+      "evidence": { "commits": [], "tests": ["infra/cloud-worker/local-container-test.sh (starts the compiled artifact and requires /health)"] },
+      "remainingGap": "Verify that CI runs `pnpm run smoke:orchestration-start` against the built artifact."
+    },
+    {
+      "id": "orchestration-dockerfile-unbuildable",
+      "title": "apps/orchestration-server/Dockerfile did not build",
+      "kind": "MAINTENANCE", "candidateType": "ADD_DOCUMENTATION", "risk": "LOW", "estimatedEffort": "SMALL",
+      "status": "FIXED",
+      "problem": "The image omitted vendor/ (file: dependency @fdlc/fab) and the other workspace manifests required by --frozen-lockfile; the persistent state directory was root-owned for a non-root user.",
+      "fix": "Dockerfile copies vendor and workspace manifests and creates /var/lib/mc-worker owned by node.",
+      "evidence": { "commits": [], "tests": ["infra/cloud-worker/local-container-test.sh"] },
+      "remainingGap": "No CI job builds the image."
+    }
+  ]
+}
