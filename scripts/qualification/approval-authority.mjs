@@ -8,7 +8,7 @@ const output=resolve(process.argv[2]);await mkdir(output,{recursive:true});
 const receipt={recordedAt:new Date().toISOString(),source:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),sourceDirty:!!execFileSync('git',['status','--porcelain'],{encoding:'utf8'}).trim(),scope:'DISPOSABLE_APPROVAL_AND_MEMBERSHIP_AUTHORITY',checks:[],failures:[],status:'IN_PROGRESS'};
 const db=await startFixtureDatabase(process.cwd(),{nativeExecution:true});
 const check=async(name,fn)=>{try{await fn();receipt.checks.push(name);}catch(e){receipt.failures.push({name,error:String(e)});}};
-const denied=/Authenticated|unavailable|unauthorized|role does not permit|permission|required/i,privateFunction=/Could not find public function|not.*public|not found/i;
+const denied=/Authenticated|unavailable|unauthorized|role does not permit|permission|required/i,foreignProjectDenied=/Project access must remain within the member's company/i,privateFunction=/Could not find public function|not.*public|not found/i;
 try{
  const s=db.seed,o=db.owner,f=await o.mutation('isolationFixture:approvalBoundarySeed',{scope:s});
  await o.mutation('isolationFixture:legacyDeliveryRole',{operatorId:s.peerId,projectId:s.projectId,tenantId:s.tenantId});
@@ -59,7 +59,7 @@ try{
  for(const[name,client]of[['anonymous',db.anonymous],['delivery-only',db.peer],['foreign-tenant',db.other]])
   await check(name+'-member-create-denied',()=>assert.rejects(client.mutation('orgMembers:create',newMember),denied));
  await check('owner-can-create-explicit-company-member',async()=>{const id=await o.mutation('orgMembers:create',newMember);assert.equal((await o.query('orgMembers:get',{id})).tenantId,s.tenantId);});
- await check('owner-cannot-create-member-with-foreign-project-grant',()=>assert.rejects(o.mutation('orgMembers:create',{...newMember,projectAccess:[{projectId:s.otherProjectId,accessLevel:'VIEW'}]}),denied));
+ await check('owner-cannot-create-member-with-foreign-project-grant',()=>assert.rejects(o.mutation('orgMembers:create',{...newMember,projectAccess:[{projectId:s.otherProjectId,accessLevel:'VIEW'}]}),foreignProjectDenied));
  for(const[name,client]of[['anonymous',db.anonymous],['delivery-only',db.peer]]){
   for(const[operation,args]of [['update',{id:f.peerMemberId,active:false}],['updatePermissions',{id:f.peerMemberId,systemRole:'OWNER'}],['addProjectAccess',{memberId:f.peerMemberId,projectId:f.restrictedProjectId,accessLevel:'VIEW'}],['removeProjectAccess',{memberId:f.peerMemberId,projectId:s.projectId}],['remove',{id:f.peerMemberId}],['move',{id:f.peerMemberId,newLevel:2}]]){
    await fault(f.peerMemberId,{active:true,systemRole:'MEMBER',projectAccess:[],level:0});
@@ -75,7 +75,7 @@ try{
  await check('owner-can-manage-explicit-same-company-access',async()=>{
   await o.mutation('orgMembers:addProjectAccess',{memberId:f.peerMemberId,projectId:f.restrictedProjectId,accessLevel:'VIEW'});
   assert.ok(await db.peer.query('tasks:get',{taskId:f.privateTaskId}));
-  await assert.rejects(o.mutation('orgMembers:addProjectAccess',{memberId:f.peerMemberId,projectId:s.otherProjectId,accessLevel:'VIEW'}),denied);
+  await assert.rejects(o.mutation('orgMembers:addProjectAccess',{memberId:f.peerMemberId,projectId:s.otherProjectId,accessLevel:'VIEW'}),foreignProjectDenied);
  });
  await check('unbound-project-cannot-be-publicly-adopted',()=>assert.rejects(db.anonymous.mutation('migrations/backfillInstanceRefs:backfillProjectTenant',{projectId:f.unboundProjectId}),privateFunction));
  for(const [fn,args] of [['standup:runDaily',{}],['approvals:expireStale',{}],['approvals:escalateOverdue',{}],['contentDrops:seedContentDrops',{}],['setupSellerFiAgents:createSellerFiAgents',{}],['agents:resetAll',{}]])
