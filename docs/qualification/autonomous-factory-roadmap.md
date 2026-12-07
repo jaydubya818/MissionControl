@@ -217,6 +217,98 @@ lines, <= 14 files, $4 cap, plan estimate $5). Convex `adept-goldfish-756`.
 | Cancellation side effect | `workflowRuns:requestCancellation` on the paused candidate also moved the WorkOrder to CANCELED; recovered with `reopenWorkOrder`, which revokes all approvals, so a new HUMAN_REVIEW decision is needed before re-dispatch |
 | Attempt 4 | dispatched 2026-12-02 under revision 3, then made stale when the owner applied revision 4 (allow dependency changes: the change budget had forbidden the required `package.json`); canceled before the worker started it. WO-001 is reopened and waits on the owner's HUMAN_REVIEW approval of revision 4, then a fresh dispatch |
 
+Update 2026-12-04:
+
+- Attempt 4 (`z57y8n0t…`, revision 4) produced a candidate with a `.gitignore`
+  and 3/3 passing unit tests; independent verification ran to a verdict
+  (**NOT_VERIFIED**): the verifier environment lacked the Playwright browser
+  revision (fixed by the sibling session in 68c2450: clean tool PATH, shared
+  browsers), and then verification proved the built app cannot run
+  (`dist/index.html` loads `/src/main.js` by absolute path).
+- Revision 5 (pin browser to system Chrome) was superseded by owner-applied
+  revision 6 (relative asset paths; candidate must pass its own browser test
+  before commit). WO-001 waits at AWAITING_APPROVAL for the HUMAN_REVIEW
+  approval of revision 6; no attempt is running.
+- P0 persistence evidence: the owner Clerk session on the stable alias was still
+  signed in after about 46 hours and a lost browser tab group, with no prompt.
+  Worker and service restarts did not require re-authentication either. Still
+  untested: redeploy and the 90-day expiry.
+
+Update 2026-12-04 (attempt 5):
+
+- Attempt 5 (`z57sq46s…`, revision 6) produced candidate `c702598` with relative
+  asset paths, a `.gitignore` and its own browser script. Independent
+  verification again ran to a verdict (**NOT_VERIFIED**). Reproduced root cause:
+  `dist/index.html` uses `<script type="module">`; Chrome blocks module scripts
+  from `file://`, so the app stays at "Loading your tasks…" when opened by
+  double-click (it renders correctly over http). The candidate's own
+  `npm run test:browser` fails on this, and the factory caught it.
+- Revision 7 (classic non-module build; browser test must load over `file://`)
+  is filed and waits on owner approval. Mission 2 was moved from BLOCKED back to
+  READY with `missions:requestCorrectiveWork` (corrective iteration 1).
+- Recurring blocker: the GitHub App installation verification and each Factory
+  readiness assessment expire after 24 hours. After any idle gap, run
+  `githubAppConnections:verifyInstallation` then `factory/configuration:assessReadiness`
+  for both Factory versions (and `activate` the verification version) or routing
+  reports EXHAUSTED and verification dispatch fails. This should be automated.
+
+Update 2026-12-04 (attempts 6-7):
+
+- Revision 7 was approved and attempt 6 dispatched under the owner's standing
+  authorization for factory-discovered corrective revisions (within the $4
+  budget and original requirements). The 24h GitHub verification and Factory
+  readiness renewal is now automated: `convex/factoryRenewal.ts` plus a 6-hourly
+  cron, inert unless `MC_QUALIFICATION_RENEWAL_REPOSITORY_ID` and
+  `MC_QUALIFICATION_RENEWAL_VERSION_IDS` are set (qualification deployment only).
+  It re-records evidence; it never activates, approves or dispatches.
+- Attempt 6 FAILED at candidate persistence ("Pre-publication candidate
+  authority differs from its frozen WorkOrder"): an operator applied revision 8
+  (accessible-interface constraints and a 500-character title limit from the
+  frozen acceptance contract) mid-run, so the run's frozen revision 7 no longer
+  matched. Revising a WorkOrder while an attempt runs invalidates that attempt.
+- Revision 8 resolves a conflict between REQ-001's 1-200 character wording and
+  the frozen contract's 500-character limit in favor of the contract. REQ-001
+  text still says 200; it should be reconciled at acceptance.
+- Attempt 7 (revision 8, candidate 16ed890) was NOT_VERIFIED. All four
+  verification commands are the candidate's own `npm run test:browser`. It used
+  a fixed browser profile (`/private/tmp/mc-todo-browser-profile`), so state from
+  the candidate's own run leaked into verification and the empty-state assertion
+  failed; its 320px assertion also matched double-encoded eval output and failed
+  on a clean profile. Revision 9 requires a hermetic, repeatable browser test.
+- Dispatch of attempt 8 is refused with `corrective-iteration-limit`:
+  `requestCorrectiveWork` increments `correctiveIterations` to 3 of 3, but
+  dispatch requires `correctiveIterations < maxCorrectiveIterations`, so the
+  third corrective iteration can never dispatch (effective cap is 2). Raising the
+  Mission cap or fixing the comparison is a governance change that needs the
+  owner's explicit decision.
+
+Update 2026-12-04 (attempts 8-15, first VERIFIED candidate):
+
+- Attempt 15 (revision 17, candidate 19c1a95 on `mc/ac5g918k53qr-o05a2zj5`) passed
+  independent verification with verdict VERIFIED. The run is PAUSED at
+  AWAITING_HUMAN_REVIEW. Review, publication and Mission acceptance remain human
+  gates and have not been taken.
+- Attempts 8-14 each failed for a distinct cause, all found by reproducing the
+  candidate's own `npm run test:browser` under a scratch HOME: executor refused to
+  commit because its sandbox cannot launch Chrome (revision 11 permits commit);
+  teardown race removing the temp profile (12); import of an uninstalled package
+  (13); `GET /json/new` rejected by Chrome 158 plus over-eager JSON.parse (14);
+  selector on a nonexistent aria-label (15); a real 320 px overflow because
+  Edit/Delete buttons rendered the full title (16); invalid selector and a same-tick
+  focus assertion (17).
+- Every verification command is the candidate's own `npm run test:browser`, which
+  the executor sandbox cannot run, so each defect surfaced only at verification
+  (about 20 minutes per cycle). Running the script to completion in a scratch copy
+  and filing all defects in one revision removed the one-defect-per-attempt loop.
+- The Mission cap was raised 3 -> 6 -> 12 by an audited operator action
+  (`missions:raiseCorrectiveIterationCap`, owner decisions in chat), after finding
+  that `requestCorrectiveWork` increments the count but dispatch requires
+  `correctiveIterations < max`, so the last iteration never dispatches. The
+  comparison is unchanged and still needs a fix. Spend recorded: $0 of the $5
+  Mission budget.
+- Open for the owner: REQ-001 text still says 1-200 characters while revision 8
+  adopted the frozen contract's 500; reconcile before acceptance.
+
 Findings worth keeping:
 
 - Verification needs an ACTIVE `VERIFICATION` Factory for the repository.
@@ -237,3 +329,39 @@ Findings worth keeping:
 Scorecard: independent verification runs end to end and fails closed; no
 candidate has been verified, delivered or accepted. Overall qualification:
 **not successful**. Publication, merge and acceptance remain human gates.
+
+## Session 4: first VERIFIED candidate, acceptance amendment and follow-ups (2026-12-05)
+
+- Candidate `19c1a95ace3a29873eee4842691df3a0cb276f2a` (attempt `z57s03py…`,
+  verification run `xs7rwer6…`): all 7 checks PASS, ASSERT-001..004 EVIDENCED,
+  HUMAN_REVIEW pending. Nothing below changes that candidate or its evidence.
+- Owner decision (chat, 2026-12-05 07:24 PT): the approved requirement is titles of
+  1-500 characters. Stale 1-200 text remains in three WorkOrder fields (WO-001):
+  `acceptanceCriteria[0]` (ASSERT-001 boundary cases `0, 1, 200, 201, whitespace`),
+  `constraints[8]` (`1 through 200 characters inclusive ... over-200 input`) and
+  `requirements[3]` (REQ-001, `1-200 characters`). The Mission spec revision also
+  carries REQ-001 at 200 and needs its own spec/plan lineage change.
+- Governed path: a WorkOrder revision (`requestWorkOrderRevision`). Any change to
+  criteria, requirements or constraints is materiality BOTH, so the revision is
+  `PENDING_APPROVAL`; applying it stales WorkOrder-scope receipts and the impacted
+  criteria receipts. The exact unchanged SHA would then need same-SHA
+  re-attestation (no executor replay) and a fresh HUMAN_REVIEW. The patch is
+  prepared (three text-only replacements, six changed lines) but **not submitted**.
+- **Blocker (2026-12-05):** Convex returned "You have exceeded the free plan limits,
+  so your deployments have been disabled" for function execution on
+  `adept-goldfish-756`; this also leaves the hosted UI on "waiting for the backend".
+  Revisions, approvals and dispatch cannot run until the owner restores the
+  deployment (plan upgrade is a paid decision). The orchestration HTTP API is
+  separately fail-closed in production (`503` without `ORCHESTRATION_API_TOKEN`),
+  which was left unchanged.
+- Follow-up work (governed, not yet filed): **corrective-iteration off-by-one.**
+  `requestCorrectiveWork` increments `correctiveIterations`, but
+  `missionIterationAuthorized` (`convex/lib/missionGovernance.ts`) requires
+  `correctiveIterations < max`, so the final allowed iteration is never
+  dispatchable. Required behavior: with `max = N`, iteration N must dispatch and
+  N + 1 must be refused with `corrective-iteration-limit`. Acceptance: tests at
+  `max-1`, `max` and `max+1`; the cap-raise workaround
+  (`raiseCorrectiveIterationCap`) stays audited and unchanged.
+- Mission `ms7g9h8h…` (read-only inspection): created by the signed-in owner through
+  the UI on 2026-12-04 12:34 PST as a corrective follow-up to `ms7xnvcg…`; plan r1
+  approved 13:14; 2 READY WorkOrders, 0 runs. Not modified.

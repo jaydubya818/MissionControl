@@ -7,6 +7,7 @@ export const ConvexQueries = {
   tasks: {
     listByStatus: "tasks:listByStatus",
     listAll: "tasks:listAll",
+    coordinatorSnapshot: "tasks:coordinatorSnapshot",
   },
   agents: {
     listAll: "agents:listAll",

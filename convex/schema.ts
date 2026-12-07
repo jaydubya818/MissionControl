@@ -284,6 +284,8 @@ const runEventType = v.union(
   v.literal("INDEPENDENT_REVIEW_STARTED"),
   v.literal("VERIFICATION_RECEIPT_CREATED"),
   v.literal("CANDIDATE_READY"),
+  v.literal("PUBLICATION_REQUESTED"),
+  v.literal("PUBLICATION_RECONCILED"),
   v.literal("SANDBOX_REQUESTED"),
   v.literal("SANDBOX_ALLOCATED"),
   v.literal("SANDBOX_STARTED"),
@@ -5796,6 +5798,7 @@ export const schemaTablesPartTwo = {
     .index("by_project", ["projectId"])
     .index("by_mission", ["missionId"])
     .index("by_work_order", ["workOrderId"])
+    .index("by_work_order_status", ["workOrderId", "status"])
     .index("by_work_order_attempt_purpose", ["workOrderId", "attemptPurpose"])
     .index("by_work_order_candidate_ready", ["workOrderId", "candidateReadyAt"])
     .index("by_repository_status", ["repositoryId", "status"])
