@@ -26,7 +26,7 @@ const REACHED = "SCOPE_RESOLUTION_REACHED";
 
 const source = readFileSync(new URL("../serviceCommands.ts", import.meta.url), "utf8");
 // Hosted line: Attempt commands use serviceAttemptAction; every other worker command uses action.
-const families = [...source.matchAll(/export const (\w+) = (?:action|serviceAttemptAction)\(\{[\s\S]*?authorize\(\s*ctx,\s*args\.envelope,\s*args\.payloadJson,\s*"([^"]+)"/g)]
+const families = [...source.matchAll(/export const (\w+) = (?:action|serviceAttemptAction|serviceCommandAction)\(\{[\s\S]*?authorize\(\s*ctx,\s*args\.envelope,\s*args\.payloadJson,\s*"([^"]+)"/g)]
   .map(([, name, capability]) => ({ name, capability, operation: (commands as Record<string, unknown>)[name] }));
 
 const binding = (bindings: Record<string, unknown>) => JSON.stringify({ schema: SERVICE_IDENTITY_BINDINGS_SCHEMA, bindings });
@@ -77,7 +77,7 @@ afterEach(() => vi.unstubAllEnvs());
 
 describe("service identity binding covers every service command", () => {
   it("finds every public service command and its capability", () => {
-    const declared = [...source.matchAll(/export const (\w+) = (?:action|serviceAttemptAction)\(/g)].map(([, name]) => name);
+    const declared = [...source.matchAll(/export const (\w+) = (?:action|serviceAttemptAction|serviceCommandAction)\(/g)].map(([, name]) => name);
     expect(families.map((family) => family.name)).toEqual(declared);
     expect(families.length).toBeGreaterThanOrEqual(35);
     expect(families.every((family) => typeof family.operation === "function" || typeof family.operation === "object")).toBe(true);

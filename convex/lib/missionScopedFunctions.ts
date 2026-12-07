@@ -420,6 +420,13 @@ export const action: typeof rawAction = ((definition: any) => rawAction({ ...def
   },
 })) as typeof rawAction;
 
+/**
+ * Actions authenticated by a signed service-command envelope (HMAC, capability, replay protection and repository
+ * scope are verified inside the handler by `authorize`/`claimScoped`). They carry no Convex user identity, so the
+ * human-identity guard on `action` must not apply to them. Everything else keeps `action`.
+ */
+export const serviceCommandAction: typeof rawAction = ((definition: any) => rawAction(definition)) as typeof rawAction;
+
 const serviceClaimValidator = v.optional(v.object({
   serviceId: v.string(), workflowRunId: v.id("workflowRuns"), capability: v.string(), expiresAt: v.number(),
 }));
