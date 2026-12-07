@@ -232,6 +232,8 @@ import type * as lib_missionIntentContributionValidators from "../lib/missionInt
 import type * as lib_missionIntentContributions from "../lib/missionIntentContributions.js";
 import type * as lib_missionLineage from "../lib/missionLineage.js";
 import type * as lib_missionPlan from "../lib/missionPlan.js";
+import type * as lib_missionPlanAdmission from "../lib/missionPlanAdmission.js";
+import type * as lib_missionPlanRouteAdmission from "../lib/missionPlanRouteAdmission.js";
 import type * as lib_missionPlanningRunState from "../lib/missionPlanningRunState.js";
 import type * as lib_missionPromptScheduling from "../lib/missionPromptScheduling.js";
 import type * as lib_missionScopedFunctions from "../lib/missionScopedFunctions.js";
@@ -664,6 +666,8 @@ declare const fullApi: ApiFromModules<{
   "lib/missionIntentContributions": typeof lib_missionIntentContributions;
   "lib/missionLineage": typeof lib_missionLineage;
   "lib/missionPlan": typeof lib_missionPlan;
+  "lib/missionPlanAdmission": typeof lib_missionPlanAdmission;
+  "lib/missionPlanRouteAdmission": typeof lib_missionPlanRouteAdmission;
   "lib/missionPlanningRunState": typeof lib_missionPlanningRunState;
   "lib/missionPromptScheduling": typeof lib_missionPromptScheduling;
   "lib/missionScopedFunctions": typeof lib_missionScopedFunctions;

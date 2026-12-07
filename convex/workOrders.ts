@@ -5854,6 +5854,25 @@ export async function requestWorkOrderRevisionHandler(
     return { revision: await ctx.db.get(revisionId), created: true };
 }
 
+/**
+ * The approver of a revision is the authenticated operator, never a client-supplied string. When team
+ * authorization is enforced, the identity comes from the verified membership and a caller-supplied
+ * `approvedBy` is ignored; if the membership carries no operator identity the approval fails closed
+ * instead of being recorded as an anonymous "operator". Only when authorization is not enforced for the
+ * deployment (local/demo) is the supplied value used.
+ */
+export function resolveRevisionApprover(
+  access: { membership: { operatorId?: unknown; mode?: string } } | null,
+  supplied?: string,
+): string {
+  if (!access) return supplied?.trim() || "operator";
+  if (access.membership.mode === "DEMO") return "demo:company-administrator";
+  if (!access.membership.operatorId) {
+    throw new Error("The approver identity could not be resolved from the authenticated session; the approval was not recorded.");
+  }
+  return String(access.membership.operatorId);
+}
+
 export const approveWorkOrderRevision = mutation({
   args: {
     workOrderRevisionId: v.id("workOrderRevisions"),
@@ -5874,6 +5893,7 @@ export const approveWorkOrderRevision = mutation({
     }
     const deliveryAccess = await requireAuthorizedDeliveryScope(ctx, workOrder.projectId, COMPANY_PERMISSIONS.APPROVE_DELIVERY);
     assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
+    const approver = resolveRevisionApprover(deliveryAccess, args.approvedBy);
 
     await logWorkOrderEvent(ctx, {
       tenantId: workOrder.tenantId,
@@ -5881,12 +5901,12 @@ export const approveWorkOrderRevision = mutation({
       workOrderId: workOrder._id,
       eventType: "REVISION_APPROVED",
       actorType: "HUMAN",
-      actorId: args.approvedBy,
+      actorId: approver,
       summary: `Revision ${revision.revisionNumber} approved`,
       metadata: { revisionId: revision._id },
     });
 
-    const updatedWorkOrder = await applyRevisionToWorkOrder(ctx, { workOrder, revision, approvedBy: args.approvedBy });
+    const updatedWorkOrder = await applyRevisionToWorkOrder(ctx, { workOrder, revision, approvedBy: approver });
     return { revision: await ctx.db.get(revision._id), workOrder: updatedWorkOrder };
   },
 });
