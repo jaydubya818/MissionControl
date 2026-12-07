@@ -332,6 +332,12 @@ export async function buildExecutionRoutingPreview(
     workflow: Doc<"workflows">;
     fallbackFactoryDefinitionVersionId?: Id<"factoryDefinitionVersions">;
     cutoffAt?: number;
+    /**
+     * Pre-presentation plan admission: `workOrder` is a virtual, not-yet-released WorkOrder, so there is no run or
+     * approval history to read and no observed-evidence scoring is needed. Eligibility facts are computed exactly as
+     * for a real WorkOrder.
+     */
+    admissionOnly?: boolean;
   },
 ) {
   const { workOrder, workflow } = input;
@@ -351,13 +357,17 @@ export async function buildExecutionRoutingPreview(
       .collect(),
     loadFactoryModelCatalogForProject(ctx, workOrder.projectId),
     loadActiveFactoryWorkerRuns(ctx),
-    ctx.db.query("workflowRuns")
-      .withIndex("by_work_order", (query) => query.eq("workOrderId", workOrder._id))
-      .collect(),
+    input.admissionOnly
+      ? Promise.resolve([] as Doc<"workflowRuns">[])
+      : ctx.db.query("workflowRuns")
+        .withIndex("by_work_order", (query) => query.eq("workOrderId", workOrder._id))
+        .collect(),
     workOrder.missionId ? ctx.db.get(workOrder.missionId) : Promise.resolve(null),
-    ctx.db.query("approvalDecisions")
-      .withIndex("by_work_order", (query) => query.eq("workOrderId", workOrder._id))
-      .collect(),
+    input.admissionOnly
+      ? Promise.resolve([] as Doc<"approvalDecisions">[])
+      : ctx.db.query("approvalDecisions")
+        .withIndex("by_work_order", (query) => query.eq("workOrderId", workOrder._id))
+        .collect(),
   ]);
   const config = activePolicy?.executionRouting ?? DEFAULT_EXECUTION_ROUTING_POLICY;
   const guardedAutoEnabled = resolveFlag(
@@ -365,12 +375,21 @@ export async function buildExecutionRoutingPreview(
     "execution-routing.guarded-auto",
     workOrder.projectId,
   ).enabled;
-  const evidenceBundle = await loadExecutionRoutingEvidenceBundle(
-    ctx,
-    workOrder.projectId,
-    cutoffAt,
-    config.evidenceWindowDays,
-  );
+  const evidenceBundle = input.admissionOnly
+    ? {
+        windowStartedAt: cutoffAt - config.evidenceWindowDays * 86_400_000,
+        cutoffAt,
+        attempts: [],
+        traces: [],
+        gates: [],
+        verifiedOutcomes: [],
+      } as Awaited<ReturnType<typeof loadExecutionRoutingEvidenceBundle>>
+    : await loadExecutionRoutingEvidenceBundle(
+      ctx,
+      workOrder.projectId,
+      cutoffAt,
+      config.evidenceWindowDays,
+    );
   const qualificationAdmission = Boolean(
     input.fallbackFactoryDefinitionVersionId
     && typeof (workOrder.metadata as Record<string, unknown> | undefined)?.qualification === "string"

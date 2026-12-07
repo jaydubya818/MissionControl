@@ -228,6 +228,18 @@ describe("Mission Planning Agent contracts", () => {
       .toThrow(/validator-cost-missing:verify-planning/);
   });
 
+  it("rejects a worker with no cost estimate or an estimate above its approved cap before the owner sees the plan", () => {
+    const noEstimate = JSON.parse(candidateOutput());
+    noEstimate.workOrderBlueprints[0].estimatedCostUsd = null;
+    expect(() => validateCandidateOutput({ output: JSON.stringify(noEstimate), inputSnapshot: inputSnapshot() }))
+      .toThrow(/worker-cost-missing:implement-planning/);
+    const overCap = JSON.parse(candidateOutput());
+    overCap.workOrderBlueprints[0].estimatedCostUsd = 3;
+    overCap.workOrderBlueprints[0].implementationPolicy.maxCostUsd = 2;
+    expect(() => validateCandidateOutput({ output: JSON.stringify(overCap), inputSnapshot: inputSnapshot() }))
+      .toThrow(/cost-exceeds-cap:implement-planning/);
+  });
+
   it("digests the JSON-safe candidate that crosses the worker boundary", () => {
     const output = JSON.parse(candidateOutput());
     output.estimatedCostUsd = null;
