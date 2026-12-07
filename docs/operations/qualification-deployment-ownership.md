@@ -21,9 +21,9 @@
 - Before the first claim the owner is implicit (`qualification-session`), with its last activity taken from the mtime of `deploy-history.log`.
 - The deploy script also refuses a revision that does not contain the last deployed revision, so a previous owner on a divergent branch cannot remove the live functions and indexes.
 
-## Ownership transfer record (2026-12-07)
+## Ownership decision record (2026-12-07)
 
-The qualification session made no commit, PR event, comment or deploy after 10:22 PT (last deploy `b4ccca7`), the worker log was untouched after 10:21, no deploy lock was held and no deploy process was running; two deploy requests on #269 (10:37 and 10:57 PT) went unanswered for 80+ minutes. Jay authorized an explicit transfer to the MissionControl execution session if the owner was inactive (11:42 PT). Ownership moved to `claude-missioncontrol-execution` via `claim --takeover`; see `ownership-history.log`.
+The qualification session was silent from 10:22 PT (last deploy `b4ccca7`) to 11:44 PT, with two deploy requests on #269 unanswered. Jay authorized an explicit transfer to the MissionControl execution session if the owner was inactive (11:42 PT). The takeover attempt at 11:44 PT was refused by the stale-owner check because the qualification session deployed `dafba7a` at that moment; no transfer was recorded and it remains the owner. The authorization stands for the next time the owner is stale (`claim --takeover`).
 
 ## Reconciliation record (2026-12-07)
 - Before: functions from `codex/mission-control-transcript-qualification` live; indexes such as `factoryDelegationTrials.*` and `enterprisePermit*` removed; other sessions' UIs failed with missing functions and extra-field validation errors.

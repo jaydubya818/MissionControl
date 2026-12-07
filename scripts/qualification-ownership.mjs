@@ -108,6 +108,8 @@ switch (command) {
     break;
   }
   case "assert-owner": {
+    // Until an explicit claim exists, the legacy owner (any caller without a session id) keeps deploying unchanged.
+    if (owner.implicit && !me) break;
     requireSession();
     if (owner.owner !== me) fail(`refused: ${owner.owner} owns the qualification deployment, not ${me}. Claim it with scripts/qualification-ownership.mjs.`, 3);
     break;

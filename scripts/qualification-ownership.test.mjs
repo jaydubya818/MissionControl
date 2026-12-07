@@ -28,6 +28,8 @@ describe("qualification deployment ownership", () => {
     expect(JSON.parse(run(root, "me", "status").out)).toMatchObject({ owner: "qualification-session", stale: true });
     expect(run(root, "me", "claim").code).toBe(3);
     expect(run(root, "me", "assert-owner").code).toBe(3);
+    expect(run(root, undefined, "assert-owner").code).toBe(0);
+    expect(run(root, "qualification-session", "assert-owner").code).toBe(0);
   });
 
   it("takes over only from a stale owner, with a reason, and records it", () => {
