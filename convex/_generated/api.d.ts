@@ -334,6 +334,7 @@ import type * as memoryLifecycle from "../memoryLifecycle.js";
 import type * as messages from "../messages.js";
 import type * as metrics from "../metrics.js";
 import type * as migrations_backfillInstanceRefs from "../migrations/backfillInstanceRefs.js";
+import type * as migrations_bindMissionOwner from "../migrations/bindMissionOwner.js";
 import type * as migrations_bindMissionPrincipals from "../migrations/bindMissionPrincipals.js";
 import type * as mission from "../mission.js";
 import type * as missionAuthorization from "../missionAuthorization.js";
@@ -764,6 +765,7 @@ declare const fullApi: ApiFromModules<{
   messages: typeof messages;
   metrics: typeof metrics;
   "migrations/backfillInstanceRefs": typeof migrations_backfillInstanceRefs;
+  "migrations/bindMissionOwner": typeof migrations_bindMissionOwner;
   "migrations/bindMissionPrincipals": typeof migrations_bindMissionPrincipals;
   mission: typeof mission;
   missionAuthorization: typeof missionAuthorization;
