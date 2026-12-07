@@ -147,6 +147,51 @@ export function compilePolicyV2VerificationPlan(input: {
   });
 }
 
+const CANDIDATE_HYGIENE_ENTRY_LIMIT = 20;
+const CANDIDATE_HYGIENE_ENTRY_LENGTH = 200;
+const CANDIDATE_HYGIENE_LIST_LENGTH = 1_200;
+const CANDIDATE_HYGIENE_KEYS = ["status", "entries", "totalEntries", "truncated"];
+
+/**
+ * Converts the verifier's post-verification worktree attestation into
+ * decision defects. The verifier still fails the Attempt when the candidate
+ * HEAD moved; this only covers an unchanged HEAD with files left behind by
+ * candidate-controlled commands (for example, an un-ignored build output).
+ * That is a candidate defect: the candidate can never be VERIFIED while it
+ * leaves the repository dirty. Absent means a pre-hygiene verifier, which
+ * failed the Attempt instead of reporting a dirty candidate.
+ */
+export function candidateHygieneDefects(value: unknown): string[] {
+  if (value === undefined) return [];
+  const invalid = () => new Error("Verification candidate hygiene attestation is invalid.");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid();
+  const attestation = value as Record<string, unknown>;
+  const keys = Object.keys(attestation);
+  if (attestation.status === "CLEAN") {
+    if (keys.length !== 1) throw invalid();
+    return [];
+  }
+  const entries = attestation.entries;
+  const totalEntries = attestation.totalEntries;
+  if (attestation.status !== "DIRTY" || keys.some((key) => !CANDIDATE_HYGIENE_KEYS.includes(key))
+    || !Array.isArray(entries) || entries.length < 1 || entries.length > CANDIDATE_HYGIENE_ENTRY_LIMIT
+    || entries.some((entry) => typeof entry !== "string" || !entry.trim()
+      || entry.length > CANDIDATE_HYGIENE_ENTRY_LENGTH || /[\u0000-\u001f\u007f]/.test(entry))
+    || typeof totalEntries !== "number" || !Number.isSafeInteger(totalEntries) || totalEntries < entries.length
+    || attestation.truncated !== (totalEntries > entries.length)) {
+    throw invalid();
+  }
+  const listed: string[] = [];
+  let length = 0;
+  for (const entry of entries as string[]) {
+    if (length + entry.length + 2 > CANDIDATE_HYGIENE_LIST_LENGTH) break;
+    listed.push(entry);
+    length += entry.length + 2;
+  }
+  const remaining = totalEntries - listed.length;
+  return [`Candidate left repository changes behind after independent verification (${totalEntries} ${totalEntries === 1 ? "path" : "paths"}: ${listed.join(", ")}${remaining > 0 ? `, and ${remaining} more` : ""}). The candidate must not produce untracked or modified files during verification; ignore or stop producing these paths.`];
+}
+
 const CHECK_STATUSES = new Set(["PASS", "FAIL", "SKIPPED", "NOT_CONFIGURED", "ERROR"]);
 
 /**

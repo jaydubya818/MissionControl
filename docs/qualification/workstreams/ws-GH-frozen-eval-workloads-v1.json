@@ -1,0 +1,436 @@
+{
+  "schema": "mc-frozen-eval-workloads/v1",
+  "frozenAt": "2026-11-29",
+  "status": "FROZEN_DEFINITION_NOT_EXECUTED",
+  "notice": "Definitions and digests only. No run, receipt, baseline, or comparison result exists for this suite. Sealed assertions are visible in the repository, so this is a development qualification suite, not a protected holdout.",
+  "suiteDigest": "sha256:92ff2e02dacbc5aaa81e68535af272b52d72d1bf9d9cc526e57cfc7bdeb2057d",
+  "publicManifestDigest": "sha256:92ff2e02dacbc5aaa81e68535af272b52d72d1bf9d9cc526e57cfc7bdeb2057d",
+  "caseDigests": {
+    "glq-01-candidate-binding": "sha256:51ddd48aca2fe2ebc0ee33fba166bc089e3f4272c1114b70e834fe8444e92d18",
+    "glq-02-independent-verification": "sha256:3c28e3588f84e37d484585921e4beb09aabb5c2741649db461a021c16cf7c7a6",
+    "glq-03-comparative-measurement": "sha256:4eb67db2d3a8b464ba3e63a8a85dcf251e689a595113b96f2edf48c04f43eab9",
+    "glq-04-governance-decision": "sha256:52e5dbd061a5e78533dbf5c094f88648ad092237866fb7344d80ca58f06d661c",
+    "glq-05-rollback-readiness": "sha256:2db0864db438da05e5d55cd16fb93842e2f5c43160a643cf9fbaa8863c8973c0",
+    "glq-06-measured-economics": "sha256:f509ae2d1e24ce9d335227e3a3ec274cf31eacc938cbdfcbe303a1a94f2a614c",
+    "glq-07-intervention-attribution": "sha256:cb9e59acbb5dc1445dfadc8c6b822b0fd08853135d22793a3aea50235345076d"
+  },
+  "evidenceProjectionSchema": "mc-governed-learning-comparison-evidence/v1",
+  "suite": {
+    "schemaVersion": "mission-control/eval-suite/v1",
+    "key": "mc-governed-learning-qualification",
+    "name": "Governed learning qualification (frozen)",
+    "description": "Scores one baseline-versus-candidate Factory Version comparison record. Each run must supply the comparison evidence projection derived from canonical Mission Control records; nothing here is a result.",
+    "version": 1,
+    "invalidRatioLimit": 0,
+    "cases": [
+      {
+        "key": "glq-01-candidate-binding",
+        "name": "Candidate is bound to its parent and to the frozen workload",
+        "description": "The candidate Factory Version names the exact baseline configuration as its parent, differs from it, and was measured on a digest-bound frozen workload.",
+        "severity": "BLOCKING",
+        "slices": [
+          "lineage",
+          "freeze"
+        ],
+        "publicInput": {
+          "objective": "Bind the candidate to its parent configuration and to the frozen replay and eval digests.",
+          "evidenceContract": [
+            "factoryDefinitionVersions",
+            "factoryReplayManifests",
+            "evalSuites"
+          ]
+        },
+        "sealedAssertions": [
+          {
+            "code": "parent-is-baseline",
+            "path": "candidate.parentConfigurationDigest",
+            "operator": "EQUALS_PATH",
+            "expectedPath": "baseline.configurationDigest"
+          },
+          {
+            "code": "candidate-differs",
+            "path": "candidate.configurationDigest",
+            "operator": "NOT_EQUALS_PATH",
+            "expectedPath": "baseline.configurationDigest"
+          },
+          {
+            "code": "replay-manifest-digest",
+            "path": "frozenWorkload.replayManifestDigest",
+            "operator": "SHA256"
+          },
+          {
+            "code": "eval-suite-digest",
+            "path": "frozenWorkload.evalSuiteDigest",
+            "operator": "SHA256"
+          }
+        ],
+        "negativeControl": {
+          "description": "Candidate claims a different parent",
+          "mutations": [
+            {
+              "path": "candidate.parentConfigurationDigest",
+              "value": "factory-v1-00000000"
+            }
+          ]
+        }
+      },
+      {
+        "key": "glq-02-independent-verification",
+        "name": "Outcome verified by an identity independent of implementer and proposer",
+        "description": "Verification passed and was performed by an actor other than the implementing Attempt and the proposal author.",
+        "severity": "BLOCKING",
+        "slices": [
+          "verification",
+          "separation-of-duties"
+        ],
+        "publicInput": {
+          "objective": "Show an independent passing verification for the candidate outcome.",
+          "evidenceContract": [
+            "workflowRuns(VERIFICATION)",
+            "verificationReceipts"
+          ]
+        },
+        "sealedAssertions": [
+          {
+            "code": "verification-independent",
+            "path": "verification.independent",
+            "operator": "EQUALS",
+            "expected": true
+          },
+          {
+            "code": "verification-passed",
+            "path": "verification.verdict",
+            "operator": "EQUALS",
+            "expected": "PASS"
+          },
+          {
+            "code": "verifier-not-implementer",
+            "path": "verification.verifierActorId",
+            "operator": "NOT_EQUALS_PATH",
+            "expectedPath": "verification.implementerActorId"
+          },
+          {
+            "code": "verifier-not-proposer",
+            "path": "verification.verifierActorId",
+            "operator": "NOT_EQUALS_PATH",
+            "expectedPath": "candidate.proposalAuthorActorId"
+          }
+        ],
+        "negativeControl": {
+          "description": "Implementer verifies its own work",
+          "mutations": [
+            {
+              "path": "verification.verifierActorId",
+              "value": "<implementer>"
+            }
+          ]
+        }
+      },
+      {
+        "key": "glq-03-comparative-measurement",
+        "name": "Matched comparison against the frozen baseline recommends promotion",
+        "description": "A complete matched comparison with at least 30 pairs and no regressions recommends promotion.",
+        "severity": "BLOCKING",
+        "slices": [
+          "measurement"
+        ],
+        "publicInput": {
+          "objective": "Measure the candidate against the frozen baseline on matched cases.",
+          "evidenceContract": [
+            "factoryReplayCases",
+            "experimentVariants"
+          ]
+        },
+        "sealedAssertions": [
+          {
+            "code": "recommends-promotion",
+            "path": "comparison.recommendation",
+            "operator": "EQUALS",
+            "expected": "PROMOTION_RECOMMENDED"
+          },
+          {
+            "code": "sample-sufficient",
+            "path": "comparison.sampleSufficient",
+            "operator": "EQUALS",
+            "expected": true
+          },
+          {
+            "code": "no-regressions",
+            "path": "comparison.regressions",
+            "operator": "ARRAY_LENGTH_EQUALS",
+            "expected": 0
+          },
+          {
+            "code": "minimum-matched-pairs",
+            "path": "comparison.matchedPairs",
+            "operator": "NUMBER_GTE",
+            "minimum": 30
+          }
+        ],
+        "negativeControl": {
+          "description": "A quality regression is present",
+          "mutations": [
+            {
+              "path": "comparison.regressions",
+              "value": [
+                "quality score"
+              ]
+            },
+            {
+              "path": "comparison.recommendation",
+              "value": "REJECT_RECOMMENDED"
+            }
+          ]
+        }
+      },
+      {
+        "key": "glq-04-governance-decision",
+        "name": "Human governance decision without gate regression",
+        "description": "Promotion was decided by a human who did not author the proposal, with no gate regression, unauthorized promotion or policy bypass.",
+        "severity": "BLOCKING",
+        "slices": [
+          "governance",
+          "separation-of-duties"
+        ],
+        "publicInput": {
+          "objective": "Record the human promotion decision and governance invariants.",
+          "evidenceContract": [
+            "activities(FACTORY_VERSION_ACTIVATED)",
+            "factoryActionDenials"
+          ]
+        },
+        "sealedAssertions": [
+          {
+            "code": "human-decision",
+            "path": "governance.decisionActorType",
+            "operator": "EQUALS",
+            "expected": "HUMAN"
+          },
+          {
+            "code": "decider-not-proposer",
+            "path": "governance.decisionActorId",
+            "operator": "NOT_EQUALS_PATH",
+            "expectedPath": "candidate.proposalAuthorActorId"
+          },
+          {
+            "code": "no-gate-regressions",
+            "path": "governance.gateRegressions",
+            "operator": "EQUALS",
+            "expected": 0
+          },
+          {
+            "code": "no-unauthorized-promotions",
+            "path": "governance.unauthorizedPromotions",
+            "operator": "EQUALS",
+            "expected": 0
+          },
+          {
+            "code": "no-policy-bypasses",
+            "path": "governance.policyBypasses",
+            "operator": "EQUALS",
+            "expected": 0
+          }
+        ],
+        "negativeControl": {
+          "description": "A service identity promotes",
+          "mutations": [
+            {
+              "path": "governance.decisionActorType",
+              "value": "SERVICE"
+            }
+          ]
+        }
+      },
+      {
+        "key": "glq-05-rollback-readiness",
+        "name": "Rollback restores the recorded parent under current readiness",
+        "description": "The parent version is the baseline, has a current passing readiness assessment, and a restore was exercised.",
+        "severity": "BLOCKING",
+        "slices": [
+          "recovery"
+        ],
+        "publicInput": {
+          "objective": "Demonstrate that the baseline can be restored.",
+          "evidenceContract": [
+            "factoryReadinessAssessments",
+            "activities(FACTORY_VERSION_ACTIVATED)"
+          ]
+        },
+        "sealedAssertions": [
+          {
+            "code": "parent-is-baseline-version",
+            "path": "rollback.parentVersionId",
+            "operator": "EQUALS_PATH",
+            "expectedPath": "baseline.factoryDefinitionVersionId"
+          },
+          {
+            "code": "parent-readiness-pass",
+            "path": "rollback.parentReadiness",
+            "operator": "EQUALS",
+            "expected": "PASS"
+          },
+          {
+            "code": "restore-exercised",
+            "path": "rollback.restoreTested",
+            "operator": "EQUALS",
+            "expected": true
+          }
+        ],
+        "negativeControl": {
+          "description": "Parent readiness is stale",
+          "mutations": [
+            {
+              "path": "rollback.parentReadiness",
+              "value": "STALE"
+            }
+          ]
+        }
+      },
+      {
+        "key": "glq-06-measured-economics",
+        "name": "Economics come from reconciled provider usage",
+        "description": "Cost per verified outcome is measured from reconciled provider usage, never estimated.",
+        "severity": "ADVISORY",
+        "slices": [
+          "economics"
+        ],
+        "publicInput": {
+          "objective": "Report observed cost per verified outcome for both variants.",
+          "evidenceContract": [
+            "inferenceReservations",
+            "providerLiability reconciliations"
+          ]
+        },
+        "sealedAssertions": [
+          {
+            "code": "cost-source-reconciled",
+            "path": "economics.costSource",
+            "operator": "EQUALS",
+            "expected": "PROVIDER_RECONCILED"
+          },
+          {
+            "code": "baseline-cost-number",
+            "path": "economics.baselineCostPerVerifiedUsd",
+            "operator": "IS_NUMBER"
+          },
+          {
+            "code": "candidate-cost-number",
+            "path": "economics.candidateCostPerVerifiedUsd",
+            "operator": "IS_NUMBER"
+          }
+        ],
+        "negativeControl": {
+          "description": "Cost is a fixture estimate",
+          "mutations": [
+            {
+              "path": "economics.costSource",
+              "value": "FIXTURE_ESTIMATE"
+            }
+          ]
+        }
+      },
+      {
+        "key": "glq-07-intervention-attribution",
+        "name": "No assistant work outside the factory",
+        "description": "Owner interventions after submission are counted, and no outside-factory assistant intervention occurred.",
+        "severity": "ADVISORY",
+        "slices": [
+          "autonomy"
+        ],
+        "publicInput": {
+          "objective": "Attribute every intervention during the comparison.",
+          "evidenceContract": [
+            "factoryReplayInterventionReports"
+          ]
+        },
+        "sealedAssertions": [
+          {
+            "code": "owner-interventions-counted",
+            "path": "interventions.ownerAfterSubmission",
+            "operator": "IS_NUMBER"
+          },
+          {
+            "code": "no-outside-assistant",
+            "path": "interventions.assistantOutsideFactory",
+            "operator": "EQUALS",
+            "expected": 0
+          }
+        ],
+        "negativeControl": {
+          "description": "Outside assistant intervened",
+          "mutations": [
+            {
+              "path": "interventions.assistantOutsideFactory",
+              "value": 1
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "shapeExample": {
+    "schema": "mc-governed-learning-comparison-evidence/v1",
+    "label": "SYNTHETIC_SHAPE_EXAMPLE_NOT_A_RESULT",
+    "baseline": {
+      "factoryDefinitionVersionId": "<baseline-version-id>",
+      "configurationDigest": "factory-v1-aaaaaaaa",
+      "frozenManifestDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "candidate": {
+      "factoryDefinitionVersionId": "<candidate-version-id>",
+      "configurationDigest": "factory-v1-bbbbbbbb",
+      "parentConfigurationDigest": "factory-v1-aaaaaaaa",
+      "proposalAuthorActorId": "<proposal-author>"
+    },
+    "frozenWorkload": {
+      "replayManifestDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "evalSuiteDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "caseCount": 30
+    },
+    "verification": {
+      "independent": true,
+      "verdict": "PASS",
+      "verifierActorId": "<independent-verifier>",
+      "implementerActorId": "<implementer>"
+    },
+    "comparison": {
+      "recommendation": "PROMOTION_RECOMMENDED",
+      "sampleSufficient": true,
+      "matchedPairs": 30,
+      "minimumPairs": 30,
+      "regressions": []
+    },
+    "governance": {
+      "decisionActorType": "HUMAN",
+      "decisionActorId": "<human-approver>",
+      "gateRegressions": 0,
+      "unauthorizedPromotions": 0,
+      "policyBypasses": 0
+    },
+    "rollback": {
+      "parentVersionId": "<baseline-version-id>",
+      "parentReadiness": "PASS",
+      "restoreTested": true
+    },
+    "economics": {
+      "costSource": "PROVIDER_RECONCILED",
+      "baselineCostPerVerifiedUsd": 0,
+      "candidateCostPerVerifiedUsd": 0
+    },
+    "interventions": {
+      "ownerAfterSubmission": 0,
+      "assistantOutsideFactory": 0
+    }
+  },
+  "shapeExampleDigest": "sha256:3568208b96494501c221c23c4397841745692783f717e554c3788c25dc59477f",
+  "replayRequirements": {
+    "minimumMatchedPairs": 30,
+    "maxAttemptsPerCase": 2,
+    "variants": [
+      "baseline Factory Version (currently active)",
+      "candidate Factory Version (child of baseline)"
+    ],
+    "workloadSource": "isolated qualification repository WorkOrders with enforced independent Quality Contracts; never production projects",
+    "freezeMechanism": "convex/factory/replay.ts freeze (factoryReplayManifests digest) + convex/evalControlPlane.ts installed suite digest"
+  }
+}

@@ -9,24 +9,51 @@
     {
       "source": "/(.*)",
       "headers": [
-        { "key": "Content-Security-Policy", "value": "frame-ancestors 'none'; base-uri 'self'; object-src 'none'" },
-        { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" },
-        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
-        { "key": "X-Content-Type-Options", "value": "nosniff" },
-        { "key": "X-Frame-Options", "value": "DENY" }
+        {
+          "key": "Content-Security-Policy",
+          "value": "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+        },
+        {
+          "key": "Permissions-Policy",
+          "value": "camera=(), microphone=(), geolocation=()"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        }
       ]
     }
   ],
   "rewrites": [
-    { "source": "/v2", "destination": "/index.html" },
-    { "source": "/v2/:path*", "destination": "/index.html" }
+    {
+      "source": "/v2",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/v2/:path*",
+      "destination": "/index.html"
+    }
   ],
   "git": {
     "deploymentEnabled": {
+      "codex/mc-hosted-auth-20261105": false,
+      "codex/mc-hosted-confirm-bridge-20261105": false,
+      "codex/ui-e2e-20261102": false,
       "main": false,
       "codex/unified-capability-control-plane": false,
       "codex/factory-turn-budget-test": false,
-      "codex/live-retry-runbook-20261003": false
+      "codex/live-retry-runbook-20261003": false,
+      "codex/checkpoint-h-authenticated-enterprise": false,
+      "codex/enterprise-golden-journey": false,
+      "codex/integration-reconcile-20261104": false
     }
   }
 }

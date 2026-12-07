@@ -18,7 +18,7 @@ import {
   executionProfileSnapshot,
 } from "../lib/executionProfile";
 import { computeCanonicalHash } from "../lib/genomeHash";
-import { planningExecutionProfileAdmissionBlockers } from "../missionPlanning";
+import { planningExecutionProfileAdmissionBlockers, planningRunPermanentlyUnclaimable } from "../missionPlanning";
 
 const manifestDigest = harnessCapabilityManifestDigest(CODEX_V1_HARNESS_MANIFEST);
 const runtimeDigest = harnessRuntimeArtifactDigest(CODEX_V1_RUNTIME_ARTIFACT);
@@ -145,6 +145,19 @@ describe("Mission planning Execution Profile admission", () => {
         qualificationDigest: narrowedProfile.qualificationDigest,
       }),
     })).toContain("EXECUTION_PROFILE_QUALIFICATION_MISMATCH");
+  });
+
+  it("marks a frozen run whose input digest cannot be reproduced as permanently unclaimable", () => {
+    const exact = fixtures();
+    expect(planningRunPermanentlyUnclaimable(exact.run)).toBe(false);
+    // Digest computed over an in-memory snapshot holding an undefined field that storage dropped.
+    const unreproducible = {
+      ...exact.run,
+      inputDigest: `sha256:${computeCanonicalHash({ ...exact.run.inputSnapshot, context: undefined })}`,
+    };
+    expect(planningRunPermanentlyUnclaimable(unreproducible)).toBe(true);
+    expect(planningExecutionProfileAdmissionBlockers({ ...exact, run: unreproducible }))
+      .toContain("EXECUTION_PROFILE_IDENTITY_MISMATCH");
   });
 
   it("retains only the complete profileless Phase 1 path", () => {

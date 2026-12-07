@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
+import { internalMutation, internalQuery, mutation, query, type MutationCtx } from "./lib/missionScopedFunctions";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
   harnessCapabilityRequirementsSatisfied,
@@ -275,7 +275,9 @@ export const request = mutation({
           : {}),
       },
     };
-    const inputDigest = digest(inputSnapshot);
+    // Digest the snapshot in the exact shape Convex stores (no undefined fields), or claim can never verify it.
+    const storedInputSnapshot = planningInputSnapshotForStorage(inputSnapshot);
+    const inputDigest = digest(storedInputSnapshot);
     const operator = await resolveOperator(ctx);
     const runId = await ctx.db.insert("missionPlanningRuns", {
       tenantId: mission.tenantId,
@@ -336,7 +338,7 @@ export const request = mutation({
       modelRouteSnapshot: route.model.routeSnapshot,
       modelQualificationDigest: route.model.qualificationDigest,
       modelQualificationSnapshot: route.model.qualificationSnapshot,
-      inputSnapshot,
+      inputSnapshot: storedInputSnapshot,
       inputDigest,
       requestedBy: operator.actorId,
       requestedActorSource: operator.actorSource,
@@ -457,6 +459,33 @@ export const claimInternal = internalMutation({
       .sort((left, right) => left.createdAt - right.createdAt);
     const run = candidates[0];
     if (!run) return { claimed: false as const, reason: "NO_CLAIMABLE_PLANNING_RUN" };
+    if (planningRunPermanentlyUnclaimable(run)) {
+      // Fail closed and terminally so one unverifiable run cannot block every later run for this repository.
+      const failure = {
+        code: "PLANNING_RUN_IDENTITY_UNVERIFIABLE",
+        message: "The run's frozen planning identity cannot be verified, so it can never be claimed.",
+        retryable: false,
+        failedAt: now,
+      };
+      await ctx.db.patch(run._id, {
+        status: "FAILED",
+        nextAttemptAt: undefined,
+        lease: undefined,
+        failure,
+        completedAt: now,
+        updatedAt: now,
+      });
+      const failed = await ctx.db.get(run._id);
+      if (failed) await recordEvent(ctx, failed, {
+        eventType: "PLANNING_RUN_FAILED",
+        status: "FAILED",
+        actorType: "SYSTEM",
+        actorId: `service:${args.ownerId}`,
+        summary: `${failure.message} Generate a new candidate.`,
+        metadata: { code: failure.code, attempt: run.attemptCount, retryable: false },
+      });
+      return { claimed: false as const, reason: failure.code };
+    }
     const [host, repository, version] = await Promise.all([
       ctx.db.get(run.hostBindingId),
       ctx.db.get(run.repositoryId),
@@ -996,6 +1025,20 @@ function assertPlanningReceiptExecutionProfile(
     || (expected && computeCanonicalHash(actual) !== computeCanonicalHash(expected))) {
     throw new Error("Planning execution receipt does not match the frozen Execution Profile identity.");
   }
+}
+
+/** Removes undefined object fields, matching how Convex stores a document. */
+export function planningInputSnapshotForStorage<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((item) => planningInputSnapshotForStorage(item)) as T;
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .map(([key, item]) => [key, planningInputSnapshotForStorage(item)])) as T;
+}
+
+/** A run's frozen identity never changes, so a run that fails it can never be claimed. */
+export function planningRunPermanentlyUnclaimable(run: Record<string, any>) {
+  return !planningRunCoreIdentityComplete(run);
 }
 
 function planningRunCoreIdentityComplete(run: Record<string, any>) {

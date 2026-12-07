@@ -56,6 +56,8 @@ import {
   mintInstallationToken,
 } from "./githubAppRuntime.js";
 import { configuredFactoryHarnessAdapters, createIsolatedFactoryHarness } from "./factoryHarnessComposition.js";
+import { controlPlaneClockReadiness, measureControlPlaneClockSkew, type ControlPlaneClockMeasurement } from "./controlPlaneClock.js";
+import { harnessStartupReadinessIssues } from "./harnessStartupReadiness.js";
 import { loadFabExecutorAdapter } from "./fabExecutorAdapter.js";
 import { createFabBedrockBrokerFactory } from "./fabBedrockBroker.js";
 import { createFabOpenRouterBrokerFactory } from "./fabOpenRouterBroker.js";
@@ -78,6 +80,8 @@ import {
 import { localQualificationRepositoryBinding } from "./localQualificationRepository.js";
 import { resolveServerBinding } from "./runtimeServerConfig.js";
 import os from "node:os";
+import { parseFactoryVersionBindings } from "./factoryStartupReadiness.js";
+import { nextCoordinatorTickDelay, type CoordinatorTickResult } from "./coordinatorTickBackoff.js";
 
 // Fab enrollment/configuration is explicit startup input. Capture its selected source
 // before MC's legacy dotenv loading so repository dotenv cannot enroll or override it.
@@ -115,6 +119,7 @@ const { host: HOST, port: PORT } = resolveServerBinding();
 const CONVEX_URL = process.env.CONVEX_URL ?? "";
 const PROJECT_SLUG = process.env.PROJECT_SLUG ?? "openclaw";
 const TICK_INTERVAL_MS = parseInt(process.env.TICK_INTERVAL_MS ?? "30000", 10);
+const COORDINATOR_IDLE_MAX_MS = parseInt(process.env.COORDINATOR_IDLE_MAX_MS ?? "300000", 10);
 const AGENTS_DIR = process.env.AGENTS_DIR ?? path.resolve(process.cwd(), "../../agents");
 const AUTOMATION_REPOSITORY_ROOT = path.resolve(process.env.AUTOMATION_REPOSITORY_ROOT ?? process.cwd());
 const CODEX_FACTORY_WORKER_ENABLED = process.env.CODEX_FACTORY_WORKER_ENABLED === "true";
@@ -180,6 +185,12 @@ const REMOTE_SANDBOX_BACKEND_READY = Boolean(bedrockTransport)
   || (process.env.CODEX_WORKER_REMOTE_SANDBOX_ENABLED === "1"
     && Boolean(process.env.EXEDEV_IDENTITY_FILE?.trim())
     && Boolean(process.env.OPENROUTER_MANAGEMENT_API_KEY?.trim()));
+// Remote-only Codex: Attempts run only in the admitted sandbox image; the host
+// never runs Codex, so it needs no local native runtime. Requires the remote backend.
+const CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST = process.env.CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST?.trim() || undefined;
+if (CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST && (!CODEX_FACTORY_WORKER_ENABLED || !REMOTE_SANDBOX_BACKEND_READY)) {
+  executionConfigurationErrors.push("CODEX_REMOTE_ONLY_REQUIRES_REMOTE_SANDBOX");
+}
 const FACTORY_WORKER_EXECUTION_BACKENDS = OFFLINE_FACTORY_WORKER_ENABLED
   ? ["isolated-container"] as const
   : REMOTE_SANDBOX_BACKEND_READY
@@ -313,6 +324,7 @@ const factoryBootstrap = optionalExecutionConfiguration("FACTORY_BOOTSTRAP_INVAL
   const factoryHarnessRegistry = new HarnessAdapterRegistry(
     [...configuredFactoryHarnessAdapters({
       codexEnabled: CODEX_FACTORY_WORKER_ENABLED,
+      codexRemoteOnlyImageDigest: CODEX_WORKER_REMOTE_ONLY_IMAGE_DIGEST,
       codexBedrockEnabled: CODEX_BEDROCK_HARNESS_ENABLED,
       codexBedrockRouteAdmitted: Boolean(bedrockTransport),
       deepseekEnabled: DEEPSEEK_HARNESS_EXECUTOR_ENABLED,
@@ -426,7 +438,7 @@ const activeAutomationExecutions = new Map<string, { claimId: string; controller
 const READ_ONLY_EXECUTION_OWNER = "orchestration-server:read-only-automation";
 const READ_ONLY_EXECUTION_LEASE_MS = 60_000;
 const READ_ONLY_EXECUTION_HEARTBEAT_MS = 20_000;
-let tickTimer: ReturnType<typeof setInterval> | null = null;
+let tickTimer: ReturnType<typeof setTimeout> | null = null;
 let lastTickAt: number | null = null;
 let lastTickResult: any = null;
 let tickCount = 0;
@@ -436,6 +448,7 @@ let factoryExecutionReadiness: FactoryExecutionReadiness = DURABLE_FACTORY_WORKE
   ? "STARTING"
   : "DISABLED";
 let factoryExecutionReadinessCode: string | null = null;
+let controlPlaneClock: ControlPlaneClockMeasurement | null = null;
 
 // ============================================================================
 // COORDINATOR TICK
@@ -450,11 +463,13 @@ let factoryExecutionReadinessCode: string | null = null;
 async function runTick(): Promise<any> {
   try {
     // 1. Fetch current state from Convex
-    const [inboxTasks, allTasks, agents] = await Promise.all([
-      client.query(ConvexQueries.tasks.listByStatus as any, { status: "INBOX" }),
-      client.query(ConvexQueries.tasks.listAll as any, {}),
+    // Projection-free task snapshot (#262): the tick needs raw task fields only.
+    const [snapshot, agents] = await Promise.all([
+      client.query(ConvexQueries.tasks.coordinatorSnapshot as any, {}),
       client.query(ConvexQueries.agents.listAll as any, {}),
     ]);
+    const inboxTasks = snapshot?.inboxTasks ?? [];
+    const allTasks = snapshot?.allTasks ?? [];
     const decomposedParentIds = new Set(
       (allTasks ?? [])
         .map((task: any) => task.parentTaskId)
@@ -490,8 +505,10 @@ async function runTick(): Promise<any> {
           id: a._id,
           name: a.name,
           role: a.role,
+          status: a.status,
+          allowedTaskTypes: a.allowedTaskTypes ?? [],
           capabilities: a.allowedTaskTypes ?? [],
-          currentTaskCount:
+          activeTaskCount:
             (allTasks ?? []).filter(
               (t: any) =>
                 t.assigneeIds?.includes(a._id) &&
@@ -698,6 +715,9 @@ app.get("/ready", (c) => {
       accounting: accountingReady ? "READY" : accountingInitializing ? "STARTING" : "FAILED",
       factoryExecution: factoryExecutionReadiness,
     },
+    controlPlaneClock: controlPlaneClock?.ok
+      ? { skewMs: Math.round(controlPlaneClock.skewMs), uncertaintyMs: Math.round(controlPlaneClock.uncertaintyMs), measuredAt: controlPlaneClock.measuredAt }
+      : controlPlaneClock ? { error: controlPlaneClock.reason, measuredAt: controlPlaneClock.measuredAt } : null,
     code: factoryExecutionReadinessCode,
   }, ready ? 200 : 503);
 });
@@ -1804,6 +1824,17 @@ export async function startFactoryExecution(): Promise<boolean> {
       factoryExecutionReadinessCode = "ACCOUNTING_CONFIGURATION_OR_STORAGE_INVALID";
       return false;
     }
+    // Leases and heartbeats assume worker and control-plane clocks agree.
+    controlPlaneClock = await measureControlPlaneClockSkew({ backendUrl: CONVEX_URL ?? "" });
+    const clockReadiness = controlPlaneClockReadiness(controlPlaneClock);
+    console.log(`[orchestration] control-plane clock: ${controlPlaneClock.ok
+      ? `skew ${Math.round(controlPlaneClock.skewMs)} ms ± ${Math.round(controlPlaneClock.uncertaintyMs)} ms`
+      : controlPlaneClock.reason}`);
+    if (!clockReadiness.ok) {
+      factoryExecutionReadiness = "FAILED";
+      factoryExecutionReadinessCode = clockReadiness.code;
+      return false;
+    }
     if (!factoryConfigurationConflict && factoryHostReporter) {
       await assertHarnessAdaptersReady(factoryHarnessRegistry);
       await factoryHostReporter.start();
@@ -1843,14 +1874,21 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
   startedAt = Date.now();
 
   if (options.coordinatorEnabled !== false && !OFFLINE_FACTORY_WORKER_ENABLED && !SHADOW_PROVIDER_ONLY) {
-    tickTimer = setInterval(() => {
-      runTick().catch((err) => {
-        console.error("[orchestration] Tick loop error:", err);
-      });
-    }, TICK_INTERVAL_MS);
+    // Adaptive interval (#262): idle or failing ticks back off to COORDINATOR_IDLE_MAX_MS; any action resets it.
+    let tickDelayMs = TICK_INTERVAL_MS;
+    const scheduleTick = (result: CoordinatorTickResult) => {
+      tickDelayMs = nextCoordinatorTickDelay(tickDelayMs, result, TICK_INTERVAL_MS, COORDINATOR_IDLE_MAX_MS);
+      tickTimer = setTimeout(() => {
+        runTick().catch((err) => {
+          console.error("[orchestration] Tick loop error:", err);
+          return { error: String(err) };
+        }).then(scheduleTick);
+      }, tickDelayMs);
+    };
 
     runTick().then((result) => {
       console.log(`[orchestration] Initial tick complete:`, result);
+      scheduleTick(result);
     });
   }
   void startFactoryExecution();
@@ -1864,7 +1902,7 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
 
   process.on("SIGINT", async () => {
     console.log("\n[orchestration] Shutting down...");
-    if (tickTimer) clearInterval(tickTimer);
+    if (tickTimer) clearTimeout(tickTimer);
     factoryHostReporter?.stop();
     await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), accountingRuntime.stop()]);
     await Promise.all(factoryHarnessRegistry.registrations().map(({ adapter }) =>
@@ -1881,7 +1919,7 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
 
   process.on("SIGTERM", async () => {
     console.log("\n[orchestration] SIGTERM received, shutting down...");
-    if (tickTimer) clearInterval(tickTimer);
+    if (tickTimer) clearTimeout(tickTimer);
     factoryHostReporter?.stop();
     await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), accountingRuntime.stop()]);
     await Promise.all(factoryHarnessRegistry.registrations().map(({ adapter }) =>
@@ -1911,18 +1949,8 @@ function requiredRuntimeSetting(name: string) {
 }
 
 async function assertHarnessAdaptersReady(registry: HarnessAdapterRegistry) {
-  const health = await Promise.all(
-    registry.registrations().map(async ({ adapter, capabilities, manifest }) => ({
-      identity: manifest?.identity ?? { adapterId: capabilities.adapter, adapterVersion: capabilities.version },
-      health: await adapter.health(),
-    })),
-  );
-  const unavailable = health.filter(({ health: result }) => result.status !== "READY");
-  if (unavailable.length > 0) {
-    throw new Error(unavailable.map(({ identity, health: result }) =>
-      `${identity.adapterId}/${identity.adapterVersion}: ${result.details ?? result.status}`
-    ).join("; "));
-  }
+  const issues = await harnessStartupReadinessIssues(registry.registrations(), FACTORY_WORKER_EXECUTION_BACKENDS);
+  if (issues.length > 0) throw new Error(issues.join("; "));
 }
 
 function boundedPositiveInteger(value: string | undefined, fallback: number) {
@@ -1933,32 +1961,6 @@ function boundedPositiveInteger(value: string | undefined, fallback: number) {
 function commaSeparatedValues(value: string | undefined) {
   const values = value?.split(",").map((item) => item.trim()).filter(Boolean);
   return values?.length ? values : undefined;
-}
-
-function parseFactoryVersionBindings(
-  value: string | undefined,
-  repositoryId: string,
-): FactoryHostReporterConfig["factoryVersionBindings"] {
-  if (!value?.trim()) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new Error("CODEX_WORKER_FACTORY_VERSION_BINDINGS_JSON must be valid JSON.");
-  }
-  if (!Array.isArray(parsed) || parsed.length < 1 || parsed.length > 32) {
-    throw new Error("CODEX_WORKER_FACTORY_VERSION_BINDINGS_JSON must contain 1-32 bindings.");
-  }
-  return parsed.map((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      throw new Error("Every Factory Version worker binding must be an object.");
-    }
-    const binding = item as Record<string, unknown>;
-    if (binding.repositoryId !== repositoryId) {
-      throw new Error("Factory Version worker bindings must use CODEX_WORKER_REPOSITORY_ID.");
-    }
-    return binding as unknown as NonNullable<FactoryHostReporterConfig["factoryVersionBindings"]>[number];
-  });
 }
 
 function attestationStatus(value: string | undefined) {

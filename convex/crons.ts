@@ -17,14 +17,14 @@ const crons = cronJobs();
 crons.interval(
   "expire stale approvals",
   { minutes: 60 },
-  api.approvals.expireStale
+  internal.approvals.expireStale
 );
 
 // Escalate pending approvals breaching SLA every 10 minutes
 crons.interval(
   "escalate overdue approvals",
   { minutes: 60 },
-  api.approvals.escalateOverdue,
+  internal.approvals.escalateOverdue,
   {}
 );
 
@@ -39,7 +39,7 @@ crons.interval(
 crons.daily(
   "daily standup report",
   { hourUTC: 9, minuteUTC: 0 },
-  api.standup.runDaily
+  internal.standup.runDaily
 );
 
 // Daily CEO brief to Telegram at 09:00 UTC
@@ -107,6 +107,15 @@ crons.interval(
   "evaluate alert rules",
   { hours: 6 },
   internal.alertRules.evaluateRules
+);
+
+// Renews the 24h GitHub installation verification and Factory readiness
+// assessments for the repository named in MC_QUALIFICATION_RENEWAL_*; a no-op
+// when those env vars are unset.
+crons.interval(
+  "renew qualification factory readiness",
+  { hours: 6 },
+  internal.factoryRenewal.renewQualificationReadiness
 );
 
 export default crons;

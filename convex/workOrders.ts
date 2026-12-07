@@ -1,12 +1,19 @@
+import { internalMutation as administrativeMutation } from "./_generated/server";
 import { dispatchArgs } from './lib/workOrderDispatchArgs';
 import { requireWorkOrderCapabilityAdmission, type CapabilityPermits } from "./lib/capabilityAdmission";
+import { serviceInternalMutation } from "./lib/missionScopedFunctions";
+import { canonicalDigest } from "@mission-control/shared";
+import { prepareCanonicalDelegation, DELEGATION_PREPARATION, LOCAL_DELEGATION_REPOSITORY } from "./lib/enterpriseDelegationAdmission";
+import { denyEnterprisePaidAuthority } from "./lib/enterpriseAttemptAccounting";
+import { requireEnterpriseQualificationOwner } from "./lib/enterpriseQualificationAccess";
 import { assertQualificationActivation } from "./lib/factoryQualificationScope";
 import { reserveOfflineAttemptBudget } from "./lib/offlineAttemptBudget";
+import { freezeNativeEngineeringTariff } from "./lib/nativeEngineeringTariff";
 import { NO_INFERENCE_CONSTRAINT } from "./lib/offlineExecutionPolicy";
 import { deterministicFactoryVersionIssues } from "./lib/factoryWorkflowContract";
 import { factoryVersionExecutionProfileProjection } from "./lib/executionProfileAdmission";
 import { v } from "convex/values";
-import { internalMutation, mutation, query } from "./_generated/server";
+import { internalMutation, mutation, query, reviewerMutation, missionAuthorityDatabase } from "./lib/missionScopedFunctions";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -786,6 +793,14 @@ async function applyFactoryHumanReviewDecision(ctx: any, input: {
   const outcome = factoryHumanReviewOutcome(input.decision);
   const now = Date.now();
   if (outcome === "RESUME_PUBLISH") {
+    // The post-commit verifier sync clears the WorkOrder's execution pointer, and claim
+    // admits only the WorkOrder's current run: re-point it at the resumed Attempt unless
+    // another run is genuinely active.
+    const currentRun = input.workOrder.currentExecutionRunId && input.workOrder.currentExecutionRunId !== input.run._id
+      ? await ctx.db.get(input.workOrder.currentExecutionRunId) : null;
+    if (currentRun && ACTIVE_RUN_STATUSES.includes(currentRun.status as any)) {
+      throw new Error("Publication cannot resume while another execution run is active for this WorkOrder.");
+    }
     const idempotencyKey = `${input.sourceReceipt.idempotencyKey ?? input.sourceReceipt._id}:human-review:${input.approvalDecision._id}`;
     let resolvedReceipt = await ctx.db.query("verificationReceipts")
       .withIndex("by_idempotency", (q: any) => q.eq("idempotencyKey", idempotencyKey))
@@ -891,6 +906,7 @@ async function applyFactoryHumanReviewDecision(ctx: any, input: {
         approvedAt: now,
       },
     });
+    await ctx.db.patch(input.workOrder._id, { currentExecutionRunId: input.run._id, updatedAt: now });
     await insertFactoryReviewRunEvent(ctx, input.run, {
       idempotencyKey: `factory-human-review:${input.run.runId}:${input.approvalDecision._id}:resumed`,
       eventType: "RUN_RESUMED",
@@ -2123,6 +2139,7 @@ export const create = mutation({
 
 type DispatchArgs = {
   capabilityPermits?: CapabilityPermits;
+  isolatedLocalDelegation?: boolean;
   workOrderId: Id<"workOrders">;
   taskId?: Id<"tasks">;
   workflowId?: string;
@@ -2148,6 +2165,13 @@ type DispatchArgs = {
 type DispatchContextOptions = {
   initialContext?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
+  /**
+   * Set only by `dispatchServiceInternal`, which is reachable solely from the
+   * HMAC-verified, exact-scope `serviceCommands.dispatchWorkOrder` action. That
+   * action has already authorized the service identity against this WorkOrder's
+   * workspace and repository, so no human company membership exists to check.
+   */
+  serviceAuthorized?: boolean;
 };
 
 async function remoteRetryEvaluationState(ctx: MutationCtx, priorRun: any, existingRuns: any[]) {
@@ -2310,6 +2334,9 @@ async function reconcilePreExecutionReservation(
   },
 ) {
   const authorization = input.sourceRun.executionCostAuthorization;
+  if (authorization?.schema === "work-order-offline-cost-authorization/v1" && authorization.enterprise) {
+    throw new Error("Enterprise exposure requires canonical settlement evidence.");
+  }
   if (!authorization) {
     if ((input.proof.code === "EXECUTION_PROFILE_REJECTED_BEFORE_EXECUTOR"
       || input.proof.code === "FAB_CONFIGURATION_REJECTED_BEFORE_PROVIDER"
@@ -2369,7 +2396,7 @@ async function reconcilePreExecutionReservation(
   });
 }
 
-async function dispatchWorkOrder(
+export async function dispatchWorkOrder(
   ctx: MutationCtx,
   args: DispatchArgs,
   options: DispatchContextOptions = {},
@@ -2378,11 +2405,14 @@ async function dispatchWorkOrder(
     if (!workOrder) {
       throw new Error("WorkOrder not found");
     }
-    const deliveryAccess = await requireAuthorizedDeliveryScope(
-      ctx,
-      workOrder.projectId,
-      COMPANY_PERMISSIONS.DISPATCH_WORK
-    );
+    const serviceAuthorized = options.serviceAuthorized === true && args.actorType === "SYSTEM";
+    const deliveryAccess = serviceAuthorized
+      ? null
+      : await requireAuthorizedDeliveryScope(
+        ctx,
+        workOrder.projectId,
+        COMPANY_PERMISSIONS.DISPATCH_WORK
+      );
     assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
     let actorId = args.actorId;
     if (args.actorType === "HUMAN") {
@@ -2833,27 +2863,35 @@ async function dispatchWorkOrder(
           createdAt: Date.now(),
         });
       } else {
-        const scopeAccess = await requireWorkspaceAccess(
-          ctx,
-          refreshedWorkOrder.tenantId,
-          refreshedWorkOrder.projectId,
-          { permission: COMPANY_PERMISSIONS.DISPATCH_WORK }
-        );
-        assertAuthorizedDeliveryRecord(scopeAccess, refreshedWorkOrder);
-        authenticatedOperatorId = scopeAccess.membership.operatorId;
-        const broadDispatchAccess = scopeAccess.membership.canManageCompany || scopeAccess.roleNames.some((name) => /workspace lead|product manager|company|owner|admin/i.test(name));
-        const scopedMembership = effectiveScope.owningTeamId
-          ? scopeAccess.teamMemberships?.find((item) => item.teamId === effectiveScope.owningTeamId)
-          : undefined;
-        if (!broadDispatchAccess && !scopedMembership) {
-          throw new Error("Dispatch is limited to the operator's assigned team.");
-        }
-        if (
-          !broadDispatchAccess &&
-          scopedMembership?.role === "DEVELOPER" &&
-          (!effectiveScope.ownerMemberId || !scopeAccess.memberProfiles?.some((profile) => profile._id === effectiveScope.ownerMemberId))
-        ) {
-          throw new Error("Developers may dispatch only WorkOrders they own.");
+        // Human operator membership and team-role limits apply to human dispatch only. A
+        // service-authorized dispatch was already bound to this exact workspace and
+        // repository by the signed command; every scope, owner, environment and host
+        // check below still runs and is recorded in the receipt.
+        const scopeAccess = serviceAuthorized
+          ? null
+          : await requireWorkspaceAccess(
+            ctx,
+            refreshedWorkOrder.tenantId,
+            refreshedWorkOrder.projectId,
+            { permission: COMPANY_PERMISSIONS.DISPATCH_WORK }
+          );
+        if (scopeAccess) {
+          assertAuthorizedDeliveryRecord(scopeAccess, refreshedWorkOrder);
+          authenticatedOperatorId = scopeAccess.membership.operatorId;
+          const broadDispatchAccess = scopeAccess.membership.canManageCompany || scopeAccess.roleNames.some((name) => /workspace lead|product manager|company|owner|admin/i.test(name));
+          const scopedMembership = effectiveScope.owningTeamId
+            ? scopeAccess.teamMemberships?.find((item) => item.teamId === effectiveScope.owningTeamId)
+            : undefined;
+          if (!broadDispatchAccess && !scopedMembership) {
+            throw new Error("Dispatch is limited to the operator's assigned team.");
+          }
+          if (
+            !broadDispatchAccess &&
+            scopedMembership?.role === "DEVELOPER" &&
+            (!effectiveScope.ownerMemberId || !scopeAccess.memberProfiles?.some((profile) => profile._id === effectiveScope.ownerMemberId))
+          ) {
+            throw new Error("Developers may dispatch only WorkOrders they own.");
+          }
         }
         const [repository, team, owner, codeScopes, hostBinding] = await Promise.all([
           effectiveScope.repositoryId ? ctx.db.get(effectiveScope.repositoryId) : null,
@@ -2988,7 +3026,17 @@ async function dispatchWorkOrder(
     if (!workflow || !workflow.active) {
       throw new Error(`Workflow not available for dispatch: ${resolvedWorkflowId}`);
     }
+    if (!refreshedWorkOrder.projectId || workflow.projectId !== refreshedWorkOrder.projectId) {
+      throw new Error("Workflow is unavailable for this workspace.");
+    }
 
+    const activeRepositoryMutation = await hasActiveRepositoryMutation(ctx, refreshedWorkOrder.repositoryId);
+    if (refreshedWorkOrder.isMutating !== false && activeRepositoryMutation) {
+      throw new Error("Factory dispatch blocked (repository-mutation-already-active): Wait for the active repository mutation to finish.");
+    }
+
+    const delegatedPreparation = args.isolatedLocalDelegation === true
+      ? await prepareCanonicalDelegation(ctx, refreshedWorkOrder, args.factoryDefinitionVersionId) : null;
     const runId = generateRunId();
     const retryExecutionBinding = resolveRetryExecutionBinding({
       branch: args.branch,
@@ -3018,7 +3066,7 @@ async function dispatchWorkOrder(
     // Factory tuple control plane unless an exact baseline (or explicit pin)
     // already exists, preserving the default-off rollout contract.
     const explicitlySelectedFactory = retryFactoryDefinitionVersionId ? await ctx.db.get(retryFactoryDefinitionVersionId) : null;
-    const offlineSelected = explicitlySelectedFactory?.executionBackend === "isolated-container";
+    const offlineSelected = !!delegatedPreparation || explicitlySelectedFactory?.executionBackend === "isolated-container";
     const executionRoutingPreview = !offlineSelected && !remoteRetryState && executionRoutingRequested({
       factoryDefinitionVersionId: retryFactoryDefinitionVersionId,
       executionRoutingPin: refreshedWorkOrder.executionRoutingPin,
@@ -3031,7 +3079,7 @@ async function dispatchWorkOrder(
       : null;
     const routedFactoryDefinitionVersionId = executionRoutingPreview?.selectedFactoryDefinitionVersionId
       ?? retryFactoryDefinitionVersionId;
-    const factoryBinding = executionRoutingPreview?.result.status === "EXHAUSTED"
+    const factoryBinding = delegatedPreparation || executionRoutingPreview?.result.status === "EXHAUSTED"
       ? null
       : await resolveFactoryDispatchBinding(ctx, {
           args: {
@@ -3042,6 +3090,7 @@ async function dispatchWorkOrder(
           },
           workOrder: refreshedWorkOrder,
           workflow,
+          activeRepositoryMutation,
         });
     const taskAttempts = selectedTask
       ? existingRuns.filter((run) => run.parentTaskId === selectedTask._id)
@@ -3133,7 +3182,7 @@ async function dispatchWorkOrder(
       throw new Error(`WorkOrder is not dispatchable (${("reason" in dispatchable ? dispatchable.reason : "unknown")})`);
     }
 
-    const routing = factoryBinding?.executionBackend === "isolated-container" ? null : executionRoutingPreview
+    const routing = delegatedPreparation || factoryBinding?.executionBackend === "isolated-container" ? null : executionRoutingPreview
       ? await persistExecutionRoutingDecision(ctx, {
           preview: executionRoutingPreview,
           workOrder: refreshedWorkOrder,
@@ -3204,7 +3253,7 @@ async function dispatchWorkOrder(
       toState: "DISPATCHED",
       actorType: args.actorType,
       actorId,
-      summary: `Dispatch requested for workflow ${resolvedWorkflowId}`,
+      summary: `Dispatch requested for workflow ${workflow.workflowId}`,
       idempotencyKey: `${args.idempotencyKey}:request`,
       metadata: {
         taskId: selectedTask?._id,
@@ -3359,7 +3408,25 @@ async function dispatchWorkOrder(
           },
         })
       : null;
-    const executionManifest = executionManifestInput ? (() => {
+    const delegatedManifest = delegatedPreparation ? {
+      schema: DELEGATION_PREPARATION, runId, taskId: selectedTask?._id,
+      tenantId: refreshedWorkOrder.tenantId, projectId: refreshedWorkOrder.projectId,
+      missionId: refreshedWorkOrder.missionId, missionPlanId: refreshedWorkOrder.missionPlanId,
+      planDigest: `sha256:${computeCanonicalHash(missionPlanForDispatch)}`, ownerId: delegatedPreparation.ownerId,
+      workOrderId: refreshedWorkOrder._id, workOrderRevisionId: refreshedWorkOrder.currentRevisionId,
+      workOrderRevisionNumber: refreshedWorkOrder.currentRevisionNumber,
+      qualityContractDigest: refreshedWorkOrder.qualityContractDigest,
+      verificationContractDigest: refreshedWorkOrder.verificationContractDigest,
+      repositoryId: delegatedPreparation.repository._id, repository: delegatedPreparation.repository.repository,
+      delegatedSourceRepository: LOCAL_DELEGATION_REPOSITORY,
+      baseCommit: delegatedPreparation.admission.baselineCommit, baseTree: delegatedPreparation.admission.baselineTree,
+      factoryId: delegatedPreparation.registration.config.factoryId, factoryVersion: delegatedPreparation.registration.config.factoryVersion,
+      definitionVersionId: delegatedPreparation.version._id, configurationDigest: delegatedPreparation.version.configurationDigest,
+      workflowDigest: `sha256:${computeCanonicalHash(workflowSnapshot)}`,
+      executionProfileDigest: delegatedPreparation.version.executionProfileDigest,
+      authority: "PENDING_EXACT_OWNER_APPROVAL", productionAuthority: "NONE", publicationAuthority: "NONE",
+    } : null;
+    const executionManifest = delegatedManifest ? { manifest: delegatedManifest, digest: canonicalDigest(DELEGATION_PREPARATION, delegatedManifest) } : executionManifestInput ? (() => {
       if (factoryBinding.executionBackend === "isolated-container") {
         const { modelRoute: _modelRoute, routedModel: _routedModel, sandbox: _sandbox, ...offlineInput } = executionManifestInput;
         return buildFactoryExecutionManifest({ ...offlineInput, executionProfile: offlineInput.executionProfile!,
@@ -3379,7 +3446,8 @@ async function dispatchWorkOrder(
             : factoryBinding.version.budget.maxCostUsd,
         )
       : undefined;
-    const executionCostAuthorization = factoryBinding?.executionBackend === "isolated-container"
+    if (!delegatedPreparation && factoryBinding?.executionBackend !== "isolated-container") await denyEnterprisePaidAuthority(ctx, refreshedWorkOrder.projectId!);
+    let executionCostAuthorization = factoryBinding?.executionBackend === "isolated-container"
       ? await reserveOfflineAttemptBudget(ctx, { runId, version: factoryBinding.version, workOrder: refreshedWorkOrder,
           mission: missionForDispatch, policy: factoryBinding.policy, now })
       : factoryBinding
@@ -3420,6 +3488,9 @@ async function dispatchWorkOrder(
           authorizedAt: now,
         }
       : undefined;
+    if (executionCostAuthorization && executionManifest && factoryBinding?.executionBackend === "isolated-container") {
+      executionCostAuthorization = await freezeNativeEngineeringTariff(ctx, executionCostAuthorization as any, executionManifest.manifest, missionForDispatch);
+    }
     if (capabilityAdmission && (!factoryBinding || !executionCostAuthorization
       || !Number.isFinite(executionCostAuthorization.hardLimitUsd)
       || Math.ceil(executionCostAuthorization.hardLimitUsd * 1_000_000) > capabilityAdmission.budgetMicros))
@@ -3428,7 +3499,7 @@ async function dispatchWorkOrder(
       capabilityAuthorities: capabilityAdmission?.authorities,
       tenantId: refreshedWorkOrder.tenantId,
       runId,
-      workflowId: resolvedWorkflowId,
+      workflowId: workflow.workflowId,
       workflowVersion: workflow.version,
       workflowSnapshot,
       projectId: refreshedWorkOrder.projectId,
@@ -3498,6 +3569,11 @@ async function dispatchWorkOrder(
       spentUsd: executionCostAuthorization ? 0 : undefined,
       reservedCostUsd: executionCostAuthorization?.reservedCostUsd,
       executionCostAuthorization,
+      ...(delegatedPreparation ? { factoryDefinitionVersionId: delegatedPreparation.version._id,
+        factoryConfigurationDigest: delegatedPreparation.version.configurationDigest, executionProfileDigest: delegatedPreparation.version.executionProfileDigest,
+        repositoryId: delegatedPreparation.repository._id, policyEnvelopeId: delegatedPreparation.version.policyEnvelopeId,
+        environmentId: delegatedPreparation.version.environmentId, executorAdapter: "myfactory-local-delegation", executorVersion: "1",
+        executionBaseSha: delegatedPreparation.admission.baselineCommit, spentUsd: 0, reservedCostUsd: 0 } : {}),
       routingDecisionId: routing?.decisionId,
       routingDecisionDigest: routing?.decisionDigest,
       executionRoutingSnapshot: routing?.executionRoutingSnapshot,
@@ -3563,7 +3639,7 @@ async function dispatchWorkOrder(
       actor: actorId ?? args.actorType.toLowerCase(),
       status: "PENDING",
       startedAt: now,
-      commandSummary: `Dispatched ${resolvedWorkflowId}`,
+      commandSummary: `Dispatched ${workflow.workflowId}`,
       idempotencyKey: `${args.idempotencyKey}:run-started`,
       metadata: {
         taskId: selectedTask?._id,
@@ -3588,7 +3664,7 @@ async function dispatchWorkOrder(
     }
 
     await ctx.db.patch(refreshedWorkOrder._id, {
-      workflowId: resolvedWorkflowId,
+      workflowId: workflow.workflowId,
       state: "DISPATCHED",
       currentExecutionRunId: runDocId,
       updatedAt: now,
@@ -3621,7 +3697,7 @@ async function dispatchWorkOrder(
       actorType: args.actorType,
       actorId,
       action: "WORK_ORDER_DISPATCHED",
-      description: `Dispatched work order ${refreshedWorkOrder.title} via ${resolvedWorkflowId}`,
+      description: `Dispatched work order ${refreshedWorkOrder.title} via ${workflow.workflowId}`,
       targetType: "WORK_ORDER",
       targetId: refreshedWorkOrder._id,
       metadata: {
@@ -3647,7 +3723,7 @@ async function dispatchWorkOrder(
       actorId,
       summary: retryOfRun
         ? `Recovery run ${runId} created for terminal run ${retryOfRun.runId}`
-        : `Execution run ${runId} created for ${resolvedWorkflowId}`,
+        : `Execution run ${runId} created for ${workflow.workflowId}`,
       idempotencyKey: `${args.idempotencyKey}:dispatched`,
       metadata: {
         runId,
@@ -3739,7 +3815,7 @@ export const dispatch = mutation({
 
 export const dispatchServiceInternal = internalMutation({
   args: dispatchArgs,
-  handler: async (ctx, args) => await dispatchWorkOrder(ctx, args),
+  handler: async (ctx, args) => await dispatchWorkOrder(ctx, args, { serviceAuthorized: true }),
 });
 
 export const prepareResearchEvidenceWorkOrderInternal = internalMutation({
@@ -3964,7 +4040,11 @@ export const readiness = query({
       workOrder.missionId ? ctx.db.get(workOrder.missionId) : null,
       workOrder.missionPlanId ? ctx.db.get(workOrder.missionPlanId) : null,
       workOrder.workflowId ? ctx.db.query("workflows").withIndex("by_workflow_id", (q) => q.eq("workflowId", workOrder.workflowId!)).first() : null,
-      ctx.db.query("workflowRuns").withIndex("by_work_order", (q) => q.eq("workOrderId", workOrder._id)).collect(),
+      // Readiness only needs to know whether an active run exists. Reading every full run document (workflow,
+      // profile and manifest snapshots) cost ~1.7 MB per evaluation and re-ran on every lease heartbeat (#262).
+      Promise.all(ACTIVE_RUN_STATUSES.map((status) => ctx.db.query("workflowRuns")
+        .withIndex("by_work_order_status", (q) => q.eq("workOrderId", workOrder._id).eq("status", status))
+        .first())).then((rows) => rows.filter((row) => row !== null)),
       ctx.db.query("approvalDecisions").withIndex("by_work_order", (q) => q.eq("workOrderId", workOrder._id)).collect(),
     ]);
     const revision = workOrder.currentRevisionNumber ?? 1;
@@ -4102,9 +4182,18 @@ export const readiness = query({
   },
 });
 
+async function hasActiveRepositoryMutation(ctx: MutationCtx | QueryCtx, repositoryId?: Id<"workspaceRepositories">): Promise<boolean> {
+  if (!repositoryId) return false;
+  const activeRuns = await Promise.all((["PENDING", "RUNNING", "PAUSED"] as const).map(status =>
+    missionAuthorityDatabase(ctx).query("workflowRuns")
+      .withIndex("by_repository_status", q => q.eq("repositoryId", repositoryId).eq("status", status))
+      .filter(q => q.neq(q.field("isMutating"), false)).first()));
+  return activeRuns.some(Boolean);
+}
+
 async function resolveFactoryDispatchBinding(
   ctx: MutationCtx | QueryCtx,
-  input: { args: DispatchArgs & { attemptRunId: string }; workOrder: any; workflow: any; inspect?: boolean }
+  input: { args: DispatchArgs & { attemptRunId: string }; workOrder: any; workflow: any; inspect?: boolean; activeRepositoryMutation?: boolean }
 ): Promise<any | null> {
   const { args, workOrder, workflow } = input;
   if (!args.factoryDefinitionVersionId) {
@@ -4325,12 +4414,8 @@ async function resolveFactoryDispatchBinding(
       offlineAdmission: { profile: executionProfile!, sandboxProfile, projection: factoryVersionExecutionProfileProjection(version)!,
         workflow, repositoryDataClassification, now, projectId: String(version.projectId), tenantId: String(version.tenantId ?? ""),
         purpose: version.purpose ?? "SOFTWARE", agentBindings: version.agentBindings ?? [], deterministicOperation: version.deterministicOperation } });
-  const activeStatuses = ["PENDING", "RUNNING", "PAUSED"] as const;
-  const activeRuns = repository
-    ? (await Promise.all(activeStatuses.map((status) => ctx.db.query("workflowRuns")
-        .withIndex("by_repository_status", (q) => q.eq("repositoryId", repository._id).eq("status", status))
-        .collect()))).flat()
-    : [];
+  const activeRepositoryMutation = input.activeRepositoryMutation
+    ?? await hasActiveRepositoryMutation(ctx, repository?._id);
   const preflightInput = {
     factoryRequired: Boolean(workOrder.missionId || workOrder.repositoryId),
     versionProvided: true,
@@ -4390,7 +4475,7 @@ async function resolveFactoryDispatchBinding(
     })),
     worktreeProvided: Boolean(args.worktree?.trim() || host?.checkoutRoot?.trim()),
     mutating: workOrder.isMutating !== false,
-    activeRepositoryMutation: activeRuns.some((run) => run.isMutating !== false),
+    activeRepositoryMutation,
   };
   if (input.inspect) return {
     checks: [...(localRepositoryAdmission
@@ -4533,7 +4618,7 @@ export const setAuthorizedModelOverride = mutation({
   },
 });
 
-export const syncExecutionOutcome = internalMutation({
+export const syncExecutionOutcome = serviceInternalMutation(["attempts.report", "verification:report"])({
   args: {
     workflowRunId: v.id("workflowRuns"),
     eventType: v.union(
@@ -4770,6 +4855,7 @@ export const requestApprovalDecision = mutation({
     metadata: v.optional(v.any()),
   },
   handler: async (ctx, args) => {
+    if (args.approvalType === "SERVICE_ATTEMPT_ACCESS") throw Error("USE_SCOPED_SERVICE_GRANT_API");
     const workOrder = await ctx.db.get(args.workOrderId);
     if (!workOrder) throw new Error("WorkOrder not found");
     const deliveryAccess = await requireAuthorizedDeliveryScope(ctx, workOrder.projectId, COMPANY_PERMISSIONS.UPDATE_DELIVERY);
@@ -4865,6 +4951,7 @@ export const decideApprovalDecision = mutation({
   handler: async (ctx, args) => {
     const approvalDecision = await ctx.db.get(args.approvalDecisionId);
     if (!approvalDecision) throw new Error("ApprovalDecision not found");
+    if (approvalDecision.approvalType === "SERVICE_ATTEMPT_ACCESS") throw Error("USE_SCOPED_SERVICE_GRANT_API");
     if (args.projectId && approvalDecision.projectId !== args.projectId) {
       throw new Error("ApprovalDecision does not belong to the selected workspace");
     }
@@ -5040,6 +5127,7 @@ export const expireApprovalDecision = mutation({
   handler: async (ctx, args) => {
     const approvalDecision = await ctx.db.get(args.approvalDecisionId);
     if (!approvalDecision) throw new Error("ApprovalDecision not found");
+    if (approvalDecision.approvalType === "SERVICE_ATTEMPT_ACCESS") throw Error("USE_SCOPED_SERVICE_GRANT_API");
     const scopedWorkOrder = await ctx.db.get(approvalDecision.workOrderId);
     const deliveryAccess = await requireAuthorizedDeliveryScope(ctx, scopedWorkOrder?.projectId, COMPANY_PERMISSIONS.APPROVE_DELIVERY);
     if (scopedWorkOrder) assertAuthorizedDeliveryRecord(deliveryAccess, scopedWorkOrder);
@@ -5120,7 +5208,7 @@ export const expireFactoryHumanReviewCheckpointInternal = internalMutation({
   },
 });
 
-export const recordVerificationReceipt = mutation({
+export const recordVerificationReceipt = reviewerMutation({
   args: {
     workOrderId: v.id("workOrders"),
     workflowRunId: v.id("workflowRuns"),
@@ -5303,10 +5391,12 @@ export const accept = mutation({
     actorType: v.union(v.literal("HUMAN"), v.literal("SYSTEM"), v.literal("AGENT")),
     actorId: v.optional(v.string()),
     idempotencyKey: v.string(),
+    isolatedEnterpriseQualification: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     const workOrder = await ctx.db.get(args.workOrderId);
     if (!workOrder) throw new Error("WorkOrder not found");
+    if (args.isolatedEnterpriseQualification) await requireEnterpriseQualificationOwner(ctx, workOrder);
     if (args.actorType !== "HUMAN") {
       throw new Error("WorkOrder acceptance is reserved for an authenticated human operator.");
     }
@@ -5380,7 +5470,7 @@ export const accept = mutation({
     const policyV2Enforced = workOrder.verificationContract?.schemaVersion === 2
       && workOrder.verificationContract.enforcementMode === "ENFORCED";
     const currentVerification = policyV2Enforced
-      ? await getCurrentVerificationResult(ctx, workOrder, now)
+      ? await getCurrentVerificationResult(ctx, workOrder, now, args.isolatedEnterpriseQualification === true)
       : null;
     const currentVerificationAudit = currentVerification
       ? await appendCurrentVerificationQualityGateDecision(
@@ -5389,6 +5479,7 @@ export const accept = mutation({
           currentVerification,
           args.idempotencyKey,
           now,
+          args.isolatedEnterpriseQualification ? "ISOLATED_ENTERPRISE_QUALIFICATION" : undefined,
         )
       : null;
     const currentVerificationMetadata = currentVerification
@@ -5478,6 +5569,9 @@ export const accept = mutation({
     await ctx.db.patch(workOrder._id, {
       state: "DONE",
       acceptedRevisionNumber: workOrder.currentRevisionNumber ?? 1,
+      ...(args.isolatedEnterpriseQualification ? { metadata: { ...workOrder.metadata,
+        isolatedEnterpriseAcceptance: { acceptedAt: now, ownerActorId: acceptActorId,
+          qualityGateDecisionId: currentVerificationAudit?._id, productionAuthority: "NONE", publicationAuthority: "NONE" } } } : {}),
       currentExecutionRunId: undefined,
       blockingIssue: undefined,
       requiredHumanAction: undefined,
@@ -6036,7 +6130,7 @@ export const expireGovernanceRecords = mutation({
   },
 });
 
-export const seedDemo = mutation({
+export const seedDemo = administrativeMutation({
   args: {},
   handler: async (ctx) => {
     const existing = await ctx.db

@@ -11,7 +11,7 @@ import {
   type HarnessExecutorCapabilities,
   type HarnessRuntimeArtifactIdentity,
 } from "@mission-control/workflow-engine";
-import { ISOLATED_INVOCATION_MANIFEST, ISOLATED_INVOCATION_ADAPTER_ARTIFACT } from "@mission-control/workflow-engine/harness-contract";
+import { findKnownIsolatedHarness } from "@mission-control/workflow-engine/harness-contract";
 
 export interface HarnessAdapterBinding {
   adapter: string;
@@ -160,12 +160,14 @@ function validateCapabilities(capabilities: HarnessExecutorCapabilities) {
     || capabilities.executionBackends.some((backend) => !["persistent-worker", "remote-sandbox", "isolated-container"].includes(backend))) {
     throw new Error(`Harness adapter ${bindingKey(capabilities)} execution backends are invalid.`);
   }
+  const isolated = capabilities.adapter === "isolated-invocation" && ["2", "3"].includes(capabilities.version)
+    ? findKnownIsolatedHarness(capabilities.version) : undefined;
   if (capabilities.executionBackends.includes("isolated-container")
     && (capabilities.executionBackends.length !== 1 || capabilities.provider !== undefined
       || capabilities.supportsRepositoryMutation || capabilities.supportsResume
-      || !capabilities.capabilityManifest
-      || harnessCapabilityManifestDigest(capabilities.capabilityManifest) !== harnessCapabilityManifestDigest(ISOLATED_INVOCATION_MANIFEST)
-      || harnessRuntimeArtifactDigest(capabilities.runtimeArtifact) !== harnessRuntimeArtifactDigest(ISOLATED_INVOCATION_ADAPTER_ARTIFACT))) {
+      || !capabilities.capabilityManifest || !isolated
+      || harnessCapabilityManifestDigest(capabilities.capabilityManifest) !== harnessCapabilityManifestDigest(isolated.manifest)
+      || harnessRuntimeArtifactDigest(capabilities.runtimeArtifact) !== harnessRuntimeArtifactDigest(isolated.adapter))) {
     throw new Error("Isolated worker registration requires the exact offline backend artifact and manifest without inference or repository authority.");
   }
   const authorityDomains = ["worker", "verification", "publication", "acceptance", "memory", "observability", "learning"] as const;
@@ -195,8 +197,15 @@ function validateManifest(capabilities: HarnessExecutorCapabilities, manifest: H
     || manifest.identity.adapterVersion !== capabilities.version) {
     throw new Error(`Harness manifest identity does not match ${bindingKey(capabilities)}.`);
   }
-  if (manifest.admission.executionBackends.length !== capabilities.executionBackends.length
-    || manifest.admission.executionBackends.some((backend) => !capabilities.executionBackends.includes(backend as HarnessExecutionBackend))) {
+  // The only permitted narrowing: a remote-only registration whose identity is
+  // the sandbox image, never a worker-host executable. It removes local
+  // backends; it can never add one.
+  const narrowedToRemoteOnly = capabilities.executionBackends.length === 1
+    && capabilities.executionBackends[0] === "remote-sandbox"
+    && manifest.admission.executionBackends.includes("remote-sandbox")
+    && capabilities.runtimeArtifact.kind === "CONTAINER_IMAGE";
+  if (!narrowedToRemoteOnly && (manifest.admission.executionBackends.length !== capabilities.executionBackends.length
+    || manifest.admission.executionBackends.some((backend) => !capabilities.executionBackends.includes(backend as HarnessExecutionBackend)))) {
     throw new Error(`Harness manifest execution backends do not match ${bindingKey(capabilities)}.`);
   }
   const manifestSupportsCancel = manifest.cancellation.support === "SUPPORTED" || manifest.cancellation.support === "PARTIAL";
