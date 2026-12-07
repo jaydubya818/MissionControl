@@ -134,6 +134,25 @@ describe("deterministic Verification Decision", () => {
     expect(() => assertVerificationRunTransition("FAILED", "COMPLETED")).toThrow(/Invalid Verification Run lifecycle/);
   });
 
+  it("never verifies a candidate with a verification-time defect and keeps the defect in the reasons and digest", () => {
+    const base = { plan, evidence: passingEvidence, runStatus: "COMPLETED" as const, independence, requireHumanReview: false, evaluatedAt: 100 };
+    const clean = evaluateVerificationDecision(base);
+    const emptyDefects = evaluateVerificationDecision({ ...base, candidateDefects: [] });
+    const defect = "Candidate left repository changes behind after verification (1 path: ?? dist/index.js).";
+    const dirty = evaluateVerificationDecision({ ...base, candidateDefects: [defect] });
+    const dirtyHumanReview = evaluateVerificationDecision({ ...base, requireHumanReview: true, candidateDefects: [defect] });
+    const dirtyBlocked = evaluateVerificationDecision({ ...base, independence: { ...independence, passed: false, reasons: ["not independent"] }, candidateDefects: [defect] });
+
+    expect(clean.verdict).toBe("VERIFIED");
+    // Absent and empty defects are the pre-existing input: digest unchanged.
+    expect(emptyDefects).toEqual(clean);
+    expect(dirty.verdict).toBe("NOT_VERIFIED");
+    expect(dirty.reasons).toContain(defect);
+    expect(dirty.decisionInputDigest).not.toBe(clean.decisionInputDigest);
+    expect(dirtyHumanReview.verdict).toBe("NOT_VERIFIED");
+    expect(dirtyBlocked.verdict).toBe("BLOCKED");
+  });
+
   it("is byte-repeatable for identical stored inputs and injected time", () => {
     const input = { plan, evidence: passingEvidence, runStatus: "COMPLETED" as const, independence, requireHumanReview: false, evaluatedAt: 100 };
     expect(evaluateVerificationDecision(input)).toEqual(evaluateVerificationDecision(input));

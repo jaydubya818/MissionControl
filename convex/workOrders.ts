@@ -786,6 +786,14 @@ async function applyFactoryHumanReviewDecision(ctx: any, input: {
   const outcome = factoryHumanReviewOutcome(input.decision);
   const now = Date.now();
   if (outcome === "RESUME_PUBLISH") {
+    // The post-commit verifier sync clears the WorkOrder's execution pointer, and claim
+    // admits only the WorkOrder's current run: re-point it at the resumed Attempt unless
+    // another run is genuinely active.
+    const currentRun = input.workOrder.currentExecutionRunId && input.workOrder.currentExecutionRunId !== input.run._id
+      ? await ctx.db.get(input.workOrder.currentExecutionRunId) : null;
+    if (currentRun && ACTIVE_RUN_STATUSES.includes(currentRun.status as any)) {
+      throw new Error("Publication cannot resume while another execution run is active for this WorkOrder.");
+    }
     const idempotencyKey = `${input.sourceReceipt.idempotencyKey ?? input.sourceReceipt._id}:human-review:${input.approvalDecision._id}`;
     let resolvedReceipt = await ctx.db.query("verificationReceipts")
       .withIndex("by_idempotency", (q: any) => q.eq("idempotencyKey", idempotencyKey))
@@ -891,6 +899,7 @@ async function applyFactoryHumanReviewDecision(ctx: any, input: {
         approvedAt: now,
       },
     });
+    await ctx.db.patch(input.workOrder._id, { currentExecutionRunId: input.run._id, updatedAt: now });
     await insertFactoryReviewRunEvent(ctx, input.run, {
       idempotencyKey: `factory-human-review:${input.run.runId}:${input.approvalDecision._id}:resumed`,
       eventType: "RUN_RESUMED",
@@ -2148,6 +2157,13 @@ type DispatchArgs = {
 type DispatchContextOptions = {
   initialContext?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
+  /**
+   * Set only by `dispatchServiceInternal`, which is reachable solely from the
+   * HMAC-verified, exact-scope `serviceCommands.dispatchWorkOrder` action. That
+   * action has already authorized the service identity against this WorkOrder's
+   * workspace and repository, so no human company membership exists to check.
+   */
+  serviceAuthorized?: boolean;
 };
 
 async function remoteRetryEvaluationState(ctx: MutationCtx, priorRun: any, existingRuns: any[]) {
@@ -2369,7 +2385,7 @@ async function reconcilePreExecutionReservation(
   });
 }
 
-async function dispatchWorkOrder(
+export async function dispatchWorkOrder(
   ctx: MutationCtx,
   args: DispatchArgs,
   options: DispatchContextOptions = {},
@@ -2378,11 +2394,14 @@ async function dispatchWorkOrder(
     if (!workOrder) {
       throw new Error("WorkOrder not found");
     }
-    const deliveryAccess = await requireAuthorizedDeliveryScope(
-      ctx,
-      workOrder.projectId,
-      COMPANY_PERMISSIONS.DISPATCH_WORK
-    );
+    const serviceAuthorized = options.serviceAuthorized === true && args.actorType === "SYSTEM";
+    const deliveryAccess = serviceAuthorized
+      ? null
+      : await requireAuthorizedDeliveryScope(
+        ctx,
+        workOrder.projectId,
+        COMPANY_PERMISSIONS.DISPATCH_WORK
+      );
     assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
     let actorId = args.actorId;
     if (args.actorType === "HUMAN") {
@@ -2833,27 +2852,35 @@ async function dispatchWorkOrder(
           createdAt: Date.now(),
         });
       } else {
-        const scopeAccess = await requireWorkspaceAccess(
-          ctx,
-          refreshedWorkOrder.tenantId,
-          refreshedWorkOrder.projectId,
-          { permission: COMPANY_PERMISSIONS.DISPATCH_WORK }
-        );
-        assertAuthorizedDeliveryRecord(scopeAccess, refreshedWorkOrder);
-        authenticatedOperatorId = scopeAccess.membership.operatorId;
-        const broadDispatchAccess = scopeAccess.membership.canManageCompany || scopeAccess.roleNames.some((name) => /workspace lead|product manager|company|owner|admin/i.test(name));
-        const scopedMembership = effectiveScope.owningTeamId
-          ? scopeAccess.teamMemberships?.find((item) => item.teamId === effectiveScope.owningTeamId)
-          : undefined;
-        if (!broadDispatchAccess && !scopedMembership) {
-          throw new Error("Dispatch is limited to the operator's assigned team.");
-        }
-        if (
-          !broadDispatchAccess &&
-          scopedMembership?.role === "DEVELOPER" &&
-          (!effectiveScope.ownerMemberId || !scopeAccess.memberProfiles?.some((profile) => profile._id === effectiveScope.ownerMemberId))
-        ) {
-          throw new Error("Developers may dispatch only WorkOrders they own.");
+        // Human operator membership and team-role limits apply to human dispatch only. A
+        // service-authorized dispatch was already bound to this exact workspace and
+        // repository by the signed command; every scope, owner, environment and host
+        // check below still runs and is recorded in the receipt.
+        const scopeAccess = serviceAuthorized
+          ? null
+          : await requireWorkspaceAccess(
+            ctx,
+            refreshedWorkOrder.tenantId,
+            refreshedWorkOrder.projectId,
+            { permission: COMPANY_PERMISSIONS.DISPATCH_WORK }
+          );
+        if (scopeAccess) {
+          assertAuthorizedDeliveryRecord(scopeAccess, refreshedWorkOrder);
+          authenticatedOperatorId = scopeAccess.membership.operatorId;
+          const broadDispatchAccess = scopeAccess.membership.canManageCompany || scopeAccess.roleNames.some((name) => /workspace lead|product manager|company|owner|admin/i.test(name));
+          const scopedMembership = effectiveScope.owningTeamId
+            ? scopeAccess.teamMemberships?.find((item) => item.teamId === effectiveScope.owningTeamId)
+            : undefined;
+          if (!broadDispatchAccess && !scopedMembership) {
+            throw new Error("Dispatch is limited to the operator's assigned team.");
+          }
+          if (
+            !broadDispatchAccess &&
+            scopedMembership?.role === "DEVELOPER" &&
+            (!effectiveScope.ownerMemberId || !scopeAccess.memberProfiles?.some((profile) => profile._id === effectiveScope.ownerMemberId))
+          ) {
+            throw new Error("Developers may dispatch only WorkOrders they own.");
+          }
         }
         const [repository, team, owner, codeScopes, hostBinding] = await Promise.all([
           effectiveScope.repositoryId ? ctx.db.get(effectiveScope.repositoryId) : null,
@@ -3739,7 +3766,7 @@ export const dispatch = mutation({
 
 export const dispatchServiceInternal = internalMutation({
   args: dispatchArgs,
-  handler: async (ctx, args) => await dispatchWorkOrder(ctx, args),
+  handler: async (ctx, args) => await dispatchWorkOrder(ctx, args, { serviceAuthorized: true }),
 });
 
 export const prepareResearchEvidenceWorkOrderInternal = internalMutation({
@@ -3964,7 +3991,11 @@ export const readiness = query({
       workOrder.missionId ? ctx.db.get(workOrder.missionId) : null,
       workOrder.missionPlanId ? ctx.db.get(workOrder.missionPlanId) : null,
       workOrder.workflowId ? ctx.db.query("workflows").withIndex("by_workflow_id", (q) => q.eq("workflowId", workOrder.workflowId!)).first() : null,
-      ctx.db.query("workflowRuns").withIndex("by_work_order", (q) => q.eq("workOrderId", workOrder._id)).collect(),
+      // Readiness only needs to know whether an active run exists. Reading every full run document (workflow,
+      // profile and manifest snapshots) cost ~1.7 MB per evaluation and re-ran on every lease heartbeat (#262).
+      Promise.all(ACTIVE_RUN_STATUSES.map((status) => ctx.db.query("workflowRuns")
+        .withIndex("by_work_order_status", (q) => q.eq("workOrderId", workOrder._id).eq("status", status))
+        .first())).then((rows) => rows.filter((row) => row !== null)),
       ctx.db.query("approvalDecisions").withIndex("by_work_order", (q) => q.eq("workOrderId", workOrder._id)).collect(),
     ]);
     const revision = workOrder.currentRevisionNumber ?? 1;
@@ -4011,7 +4042,7 @@ export const readiness = query({
         hasActiveMutatingWorkOrder: siblings.some((item) => item._id !== workOrder._id && item.isMutating && ["DISPATCHED", "IN_PROGRESS"].includes(item.state)),
         predecessorHandoffValid: Boolean(blueprint) && predecessors.every(Boolean),
         budgetRemaining: mission.budgetUsd === undefined || mission.spentUsd < mission.budgetUsd,
-        correctiveIterationsRemaining: mission.correctiveIterations < mission.maxCorrectiveIterations,
+        correctiveIterationsRemaining: missionIterationAuthorized(mission.correctiveIterations, mission.maxCorrectiveIterations),
       });
       check("mission-controls", "Mission dependencies, budget and recovery", gate.ok,
         gate.ok ? "Current Mission dispatch controls pass." : `Mission dispatch blocked: ${gate.reason}.`);

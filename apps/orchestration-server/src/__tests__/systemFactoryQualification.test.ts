@@ -7,8 +7,10 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { canonicalHash } from "@mission-control/shared";
 import {
@@ -1148,11 +1150,16 @@ function lintScript() {
 }
 
 function typecheckScript() {
-  return `import { spawnSync } from "node:child_process";\nconst result = spawnSync("tsc", ["--project", "tsconfig.json", "--noEmit"], { cwd: process.cwd(), encoding: "utf8" });\nprocess.stdout.write(result.stdout ?? "");\nprocess.stderr.write(result.stderr ?? "");\nprocess.exit(result.status ?? 1);\n`;
+  // Resolve tsc by absolute path, like the tsx loader in testScript: the verifier
+  // deliberately strips node_modules/.bin from PATH, so a bare "tsc" only worked
+  // where a global install happened to exist.
+  const tscPath = createRequire(import.meta.url).resolve("typescript/bin/tsc");
+  return `import { spawnSync } from "node:child_process";\nconst result = spawnSync(process.execPath, [${JSON.stringify(tscPath)}, "--project", "tsconfig.json", "--noEmit"], { cwd: process.cwd(), encoding: "utf8" });\nprocess.stdout.write(result.stdout ?? "");\nprocess.stderr.write(result.stderr ?? "");\nprocess.exit(result.status ?? 1);\n`;
 }
 
 function testScript() {
-  return `import { spawnSync } from "node:child_process";\nconst result = spawnSync("tsx", ["--test", "tests/listingFee.test.ts"], { cwd: process.cwd(), encoding: "utf8" });\nprocess.stdout.write(result.stdout ?? "");\nprocess.stderr.write(result.stderr ?? "");\nprocess.exit(result.status ?? 1);\n`;
+  const loaderUrl = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
+  return `import { spawnSync } from "node:child_process";\nconst result = spawnSync(process.execPath, ["--import", ${JSON.stringify(loaderUrl)}, "--test", "tests/listingFee.test.ts"], { cwd: process.cwd(), encoding: "utf8" });\nprocess.stdout.write(result.stdout ?? "");\nprocess.stderr.write(result.stderr ?? "");\nprocess.exit(result.status ?? 1);\n`;
 }
 
 function verifyScript() {

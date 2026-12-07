@@ -67,7 +67,15 @@ export function evaluateVerificationDecision(input: {
   independence: VerificationIndependenceResult;
   requireHumanReview: boolean;
   evaluatedAt: number;
+  /**
+   * Candidate defects observed by the verifier outside the Plan's evidence
+   * (for example, candidate commands leaving repository changes behind).
+   * Any defect makes the verdict at best NOT_VERIFIED; absent and empty are
+   * the same pre-existing input and leave the decision digest unchanged.
+   */
+  candidateDefects?: string[];
 }): VerificationDecisionResult {
+  const candidateDefects = input.candidateDefects ?? [];
   const requiredEvidence = input.plan.requiredEvidence.filter((item) => item.required);
   const requiredRequirements = input.plan.requirements.filter((item) => item.criticality === "REQUIRED");
   const usable = input.evidence.filter((item) => item.usable);
@@ -148,13 +156,15 @@ export function evaluateVerificationDecision(input: {
   } else if (!input.independence.passed) {
     verdict = "BLOCKED";
     reasons.push(...input.independence.reasons);
-  } else if (failedRequiredEvidenceIds.length || failedRequirementIds.length || materializedRequiredCriticalRiskIds.length) {
+  } else if (failedRequiredEvidenceIds.length || failedRequirementIds.length || materializedRequiredCriticalRiskIds.length
+    || candidateDefects.length) {
     verdict = "NOT_VERIFIED";
     if (failedRequiredEvidenceIds.length) reasons.push(`Required evidence failed: ${failedRequiredEvidenceIds.join(", ")}.`);
     if (failedRequirementIds.length) reasons.push(`Required behavior was disproven: ${failedRequirementIds.join(", ")}.`);
     if (materializedRequiredCriticalRiskIds.length) {
       reasons.push(`Required critical risk materialized: ${materializedRequiredCriticalRiskIds.join(", ")}.`);
     }
+    reasons.push(...candidateDefects);
   } else if (inconclusiveRequiredEvidenceIds.length) {
     verdict = "REQUIRES_HUMAN_REVIEW";
     reasons.push(`Required evidence is inconclusive: ${inconclusiveRequiredEvidenceIds.join(", ")}.`);
@@ -180,6 +190,7 @@ export function evaluateVerificationDecision(input: {
     independence: input.independence,
     requireHumanReview: input.requireHumanReview,
     evaluatedAt: input.evaluatedAt,
+    ...(candidateDefects.length ? { candidateDefects } : {}),
   });
   return {
     runStatus: input.runStatus,

@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
+import { useGatedQuery } from "../hooks/useGatedQuery";
 import { WorkOrderReadinessPanel } from "./WorkOrderReadinessPanel";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../../../../convex/_generated/api";
@@ -205,13 +206,13 @@ export function WorkOrdersView({ projectId }: { projectId: Id<"projects"> | null
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const workOrders = useQuery(api.workOrders.list, projectId ? { projectId } : {});
+  const workOrders = useGatedQuery(api.workOrders.list, projectId ? { projectId } : {});
   const agents = useQuery(api.agents.listAll, projectId ? { projectId } : {});
   const accessibleSelectedId =
     selectedId && workOrders?.some((workOrder) => workOrder._id === selectedId)
       ? selectedId
       : null;
-  const selected = useQuery(
+  const selected = useGatedQuery(
     api.workOrders.get,
     accessibleSelectedId
       ? { workOrderId: accessibleSelectedId as Id<"workOrders"> }
@@ -234,7 +235,7 @@ export function WorkOrdersView({ projectId }: { projectId: Id<"projects"> | null
     api.projects.listCodeScopes,
     dispatchRepositoryId ? { repositoryId: dispatchRepositoryId } : "skip"
   );
-  const activeFactory = useQuery(
+  const activeFactory = useGatedQuery(
     api["factory/configuration"].getActiveForWorkOrder,
     accessibleSelectedId
       ? { workOrderId: accessibleSelectedId as Id<"workOrders"> }
@@ -501,7 +502,7 @@ export function WorkOrdersView({ projectId }: { projectId: Id<"projects"> | null
   const selectedDispatchFactoryVersionId = selected
     ? dispatchFactorySelections[selected.workOrder._id] ?? ""
     : "";
-  const workOrderReadiness = useQuery(api.workOrders.readiness,
+  const workOrderReadiness = useGatedQuery(api.workOrders.readiness,
     selected && (selected.workOrder.repositoryId || selected.workOrder.missionId) ? {
       workOrderId: selected.workOrder._id,
       factoryDefinitionVersionId: selectedDispatchFactoryVersionId
@@ -1835,6 +1836,7 @@ export function WorkOrdersView({ projectId }: { projectId: Id<"projects"> | null
                 acceptanceCriteria: criteriaFromText(payload.acceptanceCriteria, selected.workOrder.acceptanceCriteria as any),
                 changeBudget: payload.changeBudget,
                 verificationContract: payload.verificationContract,
+                positiveConstraints: payload.positiveConstraints,
                 metadata: {
                   ...(selected.workOrder.metadata ?? {}),
                   implementationPolicy: {
@@ -2391,6 +2393,7 @@ function RequestRevisionDialog({
     changeBudget: NonNullable<Doc<"workOrders">["changeBudget"]>;
     maxTotalCostUsd: number;
     verificationContract: Doc<"workOrders">["verificationContract"];
+    positiveConstraints: string[];
   }) => Promise<void>;
 }) {
   const [changeSummary, setChangeSummary] = useState("Clarify or revise WorkOrder scope");
@@ -2409,6 +2412,10 @@ function RequestRevisionDialog({
   const [allowedPathsText, setAllowedPathsText] = useState("");
   const [deniedPathsText, setDeniedPathsText] = useState("");
   const [allowSchemaChanges, setAllowSchemaChanges] = useState(false);
+  const [allowDependencyChanges, setAllowDependencyChanges] = useState(false);
+  const [authoritySurfaces, setAuthoritySurfaces] = useState<string[]>([]);
+  const [authorityReason, setAuthorityReason] = useState("");
+  const [positiveConstraintsText, setPositiveConstraintsText] = useState("");
   const [verificationCommands, setVerificationCommands] = useState<Array<{
     id: string;
     name: string;
@@ -2418,6 +2425,10 @@ function RequestRevisionDialog({
 
   useEffect(() => {
     if (!open || !workOrder) return;
+    setAllowDependencyChanges(Boolean(workOrder.changeBudget?.allowDependencyChanges));
+    setPositiveConstraintsText((workOrder.positiveConstraints ?? []).join("\n"));
+    setAuthoritySurfaces(workOrder.verificationContract?.authorityPolicy?.allowedSurfaceMutations ?? []);
+    setAuthorityReason(workOrder.verificationContract?.authorityPolicy?.reason ?? "");
     setDesiredOutcome(workOrder.desiredOutcome ?? "");
     setWorkflowId(workOrder.workflowId ?? "");
     setRepository(workOrder.repository ?? "");
@@ -2450,9 +2461,17 @@ function RequestRevisionDialog({
   const hasInvalidVerificationCommand = parsedVerificationCommands.some((command) =>
     !command.executable.trim() || !command.parsedArgs.ok
   );
+  const authorityAllowanceInvalid = authoritySurfaces.length > 0 && !authorityReason.trim();
   const revisedVerificationContract = workOrder?.verificationContract
     ? {
         ...workOrder.verificationContract,
+        authorityPolicy: authoritySurfaces.length > 0
+          ? {
+              ...(workOrder.verificationContract.authorityPolicy ?? {}),
+              allowedSurfaceMutations: authoritySurfaces as any,
+              reason: authorityReason.trim(),
+            }
+          : workOrder.verificationContract.authorityPolicy,
         checks: (workOrder.verificationContract.checks ?? []).map((check: any, index: number) => {
           const draft = parsedVerificationCommands[index];
           if (!draft || !draft.parsedArgs.ok) return check;
@@ -2517,6 +2536,7 @@ function RequestRevisionDialog({
             </div>
             <div className="space-y-1.5"><Label>Required approvals</Label><Textarea value={requiredApprovalsText} onChange={(event) => setRequiredApprovalsText(event.target.value)} rows={3} placeholder="One per line" /></div>
             <div className="space-y-1.5"><Label>Acceptance criteria</Label><Textarea value={acceptanceCriteria} onChange={(event) => setAcceptanceCriteria(event.target.value)} rows={5} placeholder="One criterion per line" /></div>
+            <div className="space-y-1.5"><Label>Frozen positive constraints</Label><Textarea value={positiveConstraintsText} onChange={(event) => setPositiveConstraintsText(event.target.value)} rows={4} placeholder="One constraint per line; carried into the executor prompt" /></div>
           </div>
           <div className="space-y-3 md:col-span-2">
             <div>
@@ -2536,6 +2556,10 @@ function RequestRevisionDialog({
             <label className="flex items-start gap-2 rounded-lg border border-[var(--panel-line)] bg-background/40 p-3 text-sm">
               <input type="checkbox" className="mt-0.5" checked={allowSchemaChanges} onChange={(event) => setAllowSchemaChanges(event.target.checked)} />
               <span><span className="font-medium text-foreground">Allow schema changes</span><span className="mt-0.5 block text-xs text-muted-foreground">Required only when the approved outcome explicitly includes a bounded schema change.</span></span>
+            </label>
+            <label className="flex items-start gap-2 rounded-lg border border-[var(--panel-line)] bg-background/40 p-3 text-sm">
+              <input type="checkbox" className="mt-0.5" aria-label="Allow dependency changes" checked={allowDependencyChanges} onChange={(event) => setAllowDependencyChanges(event.target.checked)} />
+              <span><span className="font-medium text-foreground">Allow dependency changes</span><span className="mt-0.5 block text-xs text-muted-foreground">Required for a greenfield repository where creating the package manifest and lockfile is the work. Verification-authority files stay separately governed.</span></span>
             </label>
           </div>
           {verificationCommands.length > 0 ? (
@@ -2575,6 +2599,36 @@ function RequestRevisionDialog({
                   </div>
                 ))}
               </div>
+              <div className="rounded-lg border border-[var(--panel-line)] bg-background/40 p-3">
+                <div className="text-sm font-medium text-foreground">Verification authority allowance</div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  A human-authored, frozen allowance for files that define what verification runs. Use it only when creating them is the work itself (for example a greenfield repository with no manifest yet). The candidate can never grant this to itself.
+                </p>
+                <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                  {["PACKAGE_MANIFEST", "LOCKFILE", "TEST_CONFIG", "BUILD_SCRIPT", "RUNNER_CONFIG"].map((surface) => (
+                    <label key={surface} className="flex items-center gap-2 text-xs text-foreground">
+                      <input
+                        type="checkbox"
+                        aria-label={`Allow ${surface} changes`}
+                        checked={authoritySurfaces.includes(surface)}
+                        onChange={(event) => setAuthoritySurfaces((current) => event.target.checked ? [...current, surface] : current.filter((item) => item !== surface))}
+                      />
+                      {surface}
+                    </label>
+                  ))}
+                </div>
+                <div className="mt-3 space-y-1.5">
+                  <Label htmlFor="revision-authority-reason">Allowance reason (required when any surface is allowed)</Label>
+                  <Textarea
+                    id="revision-authority-reason"
+                    aria-label="Verification authority allowance reason"
+                    value={authorityReason}
+                    onChange={(event) => setAuthorityReason(event.target.value)}
+                    rows={3}
+                  />
+                  {authorityAllowanceInvalid ? <p role="alert" className="text-xs text-danger">A reason is required to allow verification authority surfaces.</p> : null}
+                </div>
+              </div>
             </div>
           ) : null}
         </div>
@@ -2593,6 +2647,7 @@ function RequestRevisionDialog({
             acceptanceCriteria,
             maxTotalCostUsd: parsedMaxTotalCostUsd,
             verificationContract: revisedVerificationContract,
+            positiveConstraints: nonEmptyLines(positiveConstraintsText),
             changeBudget: {
               maxFilesChanged: maxFilesChanged ? Number(maxFilesChanged) : workOrder.changeBudget?.maxFilesChanged ?? 1,
               maxLinesChanged: maxLinesChanged ? Number(maxLinesChanged) : workOrder.changeBudget?.maxLinesChanged ?? 1,
@@ -2602,10 +2657,10 @@ function RequestRevisionDialog({
               prohibitedCommandClasses: workOrder.changeBudget?.prohibitedCommandClasses ?? [],
               allowSchemaChanges,
               allowMigrations: Boolean(workOrder.changeBudget?.allowMigrations),
-              allowDependencyChanges: Boolean(workOrder.changeBudget?.allowDependencyChanges),
+              allowDependencyChanges,
               allowInfrastructureChanges: Boolean(workOrder.changeBudget?.allowInfrastructureChanges),
             },
-          })} disabled={creating || !changeSummary.trim() || !reason.trim() || !hasValidTotalCostCap || hasInvalidVerificationCommand}>{creating ? "Saving…" : "Request revision"}</Button>
+          })} disabled={creating || !changeSummary.trim() || !reason.trim() || !hasValidTotalCostCap || hasInvalidVerificationCommand || authorityAllowanceInvalid}>{creating ? "Saving…" : "Request revision"}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

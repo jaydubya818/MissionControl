@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -164,6 +165,7 @@ function commandResult(
         commandClass: command.commandClass,
         output: safeOutput,
         outputTruncated: output.length > safeOutput.length,
+        verifierHost: { platform: process.platform, architecture: process.arch, nodeVersion: process.version },
         // Surfaced so an operator can see WHY a green check is not independent.
         independenceReason: independence.reason,
       },
@@ -229,10 +231,31 @@ function normalizeSpecification(input: { workOrderId: string; workOrderRevisionN
  * / `postinstall` / `prepare` are candidate-authored shell that would otherwise
  * execute before any check began.
  */
+/** Drop package-manager-injected tool dirs so a candidate cannot resolve binaries from the factory's own checkout. */
+function verifierPath(value: string | undefined) {
+  if (!value) return value;
+  return value.split(":")
+    .filter((entry) => !/(^|\/)node_modules\/\.bin$/.test(entry) && !/\/node-gyp-bin$/.test(entry))
+    .join(":");
+}
+
+/** Browser binaries are immutable shared tooling, not candidate state; reuse them despite the scratch HOME. */
+function sharedBrowsersPath() {
+  const explicit = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  if (explicit) return explicit;
+  const cache = process.platform === "darwin"
+    ? join(homedir(), "Library", "Caches", "ms-playwright")
+    : join(homedir(), ".cache", "ms-playwright");
+  return existsSync(cache) ? cache : undefined;
+}
+
 function sanitizedEnvironment(scratchHome: string) {
-  const allowed = ["PATH", "TMPDIR", "LANG", "LC_ALL", "CI", "NODE_ENV", "CARGO_HOME", "WASM_PACK_CACHE"];
+  const allowed = ["TMPDIR", "LANG", "LC_ALL", "CI", "NODE_ENV", "CARGO_HOME", "WASM_PACK_CACHE"];
+  const browsersPath = sharedBrowsersPath();
   return {
     ...Object.fromEntries(allowed.flatMap((key) => (process.env[key] ? [[key, process.env[key]!]] : []))),
+    ...(process.env.PATH ? { PATH: verifierPath(process.env.PATH)! } : {}),
+    ...(browsersPath ? { PLAYWRIGHT_BROWSERS_PATH: browsersPath } : {}),
     HOME: scratchHome,
     npm_config_ignore_scripts: "true",
     npm_config_yes: "false",

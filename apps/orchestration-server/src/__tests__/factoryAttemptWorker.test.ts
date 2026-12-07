@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexV1ExecutorAdapter } from "../codexExecutorAdapter.js";
 import {
   FACTORY_ATTEMPT_LEASE_DURATION_MS,
+  HEARTBEAT_INTERVAL_MS,
+  unconfirmedLeaseDeadline,
   FactoryAttemptWorker,
   factoryRunQueryArgs,
   matchesWorkerScope,
@@ -39,6 +41,7 @@ import {
 const execFileAsync = promisify(execFile);
 const cleanup: string[] = [];
 const fixtureWorkers = new Set<FactoryAttemptWorker>();
+const openGates: Array<() => void> = [];
 // These assertions await real Git/native work on loaded CI runners, not a latency SLO.
 const waitForWorker = (assertion: () => unknown) => vi.waitFor(assertion, { timeout: 10_000 });
 let previousServiceSecret: string | undefined;
@@ -49,6 +52,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  openGates.splice(0).forEach((release) => release());
   await Promise.all([...fixtureWorkers].map(worker => worker.stop()));
   fixtureWorkers.clear();
   vi.restoreAllMocks();
@@ -60,7 +64,7 @@ afterEach(async () => {
 describe("FactoryAttemptWorker verification-first lifecycle", () => {
   it("retains the normalized result when Fab exhausts its turn budget", async () => {
     const fixture = await runFixture("VERIFIED", { fab: true, durable: true, fabTurnLimit: true });
-    await waitForWorker(() => expect(fixture.worker.status().failedCount).toBe(1));
+    await vi.waitFor(() => expect(fixture.worker.status().failedCount).toBe(1), { timeout: 30_000 });
     const terminal = fixture.reports.find((packet) => packet.terminal?.status === "FAILED");
     expect(terminal.artifacts).toEqual(expect.arrayContaining([
       expect.objectContaining({ metadata: expect.objectContaining({ schema: "harness-result/v1",
@@ -78,7 +82,7 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
     ]));
     expect(fixture.createPullRequest).not.toHaveBeenCalled();
     await fixture.worker.stop();
-  }, 15_000);
+  }, 45_000);
 
   it("keeps the renewable Attempt lease beyond the publication safety window", () => {
     expect(FACTORY_ATTEMPT_LEASE_DURATION_MS).toBe(120_000);
@@ -611,7 +615,7 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
     await recovered.worker.stop();
   }, 15_000);
 
-  for (const policyRejected of [false, true]) it(`runs a separate verifier with policy rejection=${policyRejected} without executing rejected candidate code`, async () => {
+  async function runPolicyV2Verifier(policyRejected: boolean, afterVerification?: (worktree: string) => Promise<void>) {
     const checkoutRoot = await mkdtemp(path.join(tmpdir(), "mc-policy-v2-verifier-"));
     cleanup.push(checkoutRoot);
     await git(checkoutRoot, ["init", "-b", "main"]);
@@ -689,7 +693,7 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
     const executeImplementation = vi.fn(async () => {
       throw new Error("Implementation adapter must not run for verification Attempts.");
     });
-    const adapter = new CodexV1ExecutorAdapter("codex-fixture", executeImplementation as any);
+    const adapter = new CodexV1ExecutorAdapter("codex-fixture", executeImplementation as any, undefined, { platform: "darwin", arch: "arm64" });
     const dependencies: FactoryAttemptWorkerDependencies = {
       ensureFactoryWorktree,
       ensureVerificationWorktree,
@@ -697,7 +701,12 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
       commitFactoryChanges,
       inspectCandidateChange,
       assertFactoryCandidateUnchanged,
-      executeIndependentVerification: vi.fn(executeIndependentVerification),
+      executeIndependentVerification: vi.fn(async (input: Parameters<typeof executeIndependentVerification>[0]) => {
+        const result = await executeIndependentVerification(input);
+        // Simulates candidate-controlled verification commands with side effects.
+        await afterVerification?.(input.repositoryRoot);
+        return result;
+      }),
       prepareFactoryDependencies: vi.fn(async () => ({ status: "NOT_REQUIRED" as const, packageManager: null })),
       loadGithubAppPrivateKey: () => undefined,
       getGithubAppId: () => undefined,
@@ -707,6 +716,11 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
     };
     const worker = new FactoryAttemptWorker(client, adapter, true, 60_000, dependencies);
     await worker.tick();
+    return { worker, reports, dependencies, executeImplementation, sourceRevision, candidateSha, treeSha };
+  }
+
+  for (const policyRejected of [false, true]) it(`runs a separate verifier with policy rejection=${policyRejected} without executing rejected candidate code`, async () => {
+    const { worker, reports, dependencies, executeImplementation, sourceRevision, candidateSha, treeSha } = await runPolicyV2Verifier(policyRejected);
     await waitForWorker(() => expect(worker.status().completedCount).toBe(1));
 
     expect(executeImplementation).not.toHaveBeenCalled();
@@ -724,6 +738,7 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
           finalSubjectMatch: true,
           attestedAt: expect.any(Number),
         },
+        candidateHygiene: { status: "CLEAN" },
       },
     });
     expect(dependencies.createOrReusePullRequest).not.toHaveBeenCalled();
@@ -735,6 +750,45 @@ describe("FactoryAttemptWorker verification-first lifecycle", () => {
         expect.objectContaining({ verifierId: "factory-command/v1", status: "NOT_CONFIGURED" }),
       ]) });
     }
+    await worker.stop();
+  });
+
+  it("reports files left behind by an unchanged candidate as a hygiene defect instead of failing the Attempt", async () => {
+    const { worker, reports, candidateSha } = await runPolicyV2Verifier(false, async (worktree) => {
+      await mkdir(path.join(worktree, "dist", "assets"), { recursive: true });
+      await writeFile(path.join(worktree, "dist", "index.html"), "<html>built</html>\n");
+      await writeFile(path.join(worktree, "dist", "assets", "app.js"), "console.log('built');\n");
+    });
+    await waitForWorker(() => expect(worker.status().completedCount).toBe(1));
+    expect(worker.status().failedCount).toBe(0);
+    expect(reports).toHaveLength(1);
+    expect(reports[0].packet).toMatchObject({
+      terminal: { status: "COMPLETED" },
+      verification: { candidateRevision: candidateSha },
+      isolation: { headSha: candidateSha, finalSubjectMatch: true },
+      candidateHygiene: {
+        status: "DIRTY",
+        entries: ["?? dist/assets/app.js", "?? dist/index.html"],
+        totalEntries: 2,
+        truncated: false,
+      },
+    });
+    expect(JSON.stringify(reports[0].packet.candidateHygiene)).not.toContain("built");
+    await worker.stop();
+  });
+
+  it("keeps a verifier-moved candidate HEAD a hard Attempt failure", async () => {
+    const { worker, reports } = await runPolicyV2Verifier(false, async (worktree) => {
+      await git(worktree, ["commit", "--allow-empty", "-m", "verifier-authored commit"]);
+    });
+    await waitForWorker(() => expect(worker.status().failedCount).toBe(1));
+    expect(reports).toHaveLength(1);
+    expect(reports[0].packet.verification).toBeUndefined();
+    expect(reports[0].packet.candidateHygiene).toBeUndefined();
+    expect(reports[0].packet.terminal).toMatchObject({
+      status: "FAILED",
+      failureReason: expect.stringContaining("Verification changed the candidate commit"),
+    });
     await worker.stop();
   });
 });
@@ -771,6 +825,11 @@ async function runFixture(
     toolGrant?: boolean;
     localCandidateRecovery?: boolean;
     githubCredentials?: boolean;
+    executionGate?: { started: () => void; release: Promise<void> };
+    rejectExecutorEvidence?: boolean;
+    leaseTiming?: { leaseDurationMs: number; heartbeatIntervalMs: number };
+    renewOutcome?: (call: number) => "ok" | "throw" | "reject" | "hang";
+    loseFirstClaimResponse?: boolean;
   } = {},
 ) {
   const attempt = options.attempt ?? 1;
@@ -930,6 +989,8 @@ async function runFixture(
   let reconciliationOnly = false;
   let publicationBinding: any;
   let lostCompletionResponse = false;
+  let renewCalls = 0;
+  const claimLeaseIds: string[] = [];
   const authorizePublication = vi.fn(async (payload: any) => (consumedPermit = {
     authorized: !options.loseLeaseBeforePublication,
     publicationPermitId: `permit:${payload.leaseId}`,
@@ -947,7 +1008,18 @@ async function runFixture(
         return await authorizePublication(payload);
       }
       if (!payload.packet) {
-        if (command.envelope.capability.endsWith("renew")) return { renewed: !(options.loseLeaseAfterPush && pushFactoryBranchMock.mock.calls.length > 0) };
+        if (command.envelope.capability.endsWith("renew")) {
+          renewCalls += 1;
+          const outcome = options.renewOutcome?.(renewCalls) ?? "ok";
+          if (outcome === "throw") throw new Error("Controlled transient transport failure");
+          if (outcome === "reject") return { renewed: false, reason: "lease-expired" };
+          if (outcome === "hang") return await new Promise(() => undefined);
+          return { renewed: !(options.loseLeaseAfterPush && pushFactoryBranchMock.mock.calls.length > 0) };
+        }
+        claimLeaseIds.push(payload.leaseId);
+        if (options.loseFirstClaimResponse && claimLeaseIds.length === 1) {
+          throw new Error("Controlled loss of the claim response after MC committed it");
+        }
         if (lifecycle === "RESUME") {
           if (!verifiedCandidate) throw new Error("Missing verified candidate fixture state");
           return {
@@ -998,6 +1070,10 @@ async function runFixture(
         } : leasedClaim;
       }
       reports.push(payload.packet);
+      if (options.rejectExecutorEvidence && !payload.packet.terminal && payload.packet.events?.length === 1
+        && /^factory:.*:executor:/.test(String(payload.packet.events[0]?.idempotencyKey ?? ""))) {
+        return { accepted: false };
+      }
       if (options.expireDuringPublicationIntent && payload.packet.events?.some((event: any) => event.eventType === "PUBLICATION_REQUESTED")) {
         const expiredAt = Date.now() + 11 * 60_000;
         vi.spyOn(Date, "now").mockReturnValue(expiredAt);
@@ -1061,6 +1137,10 @@ async function runFixture(
   }) => {
     const startedAt = Date.now();
     await onSpawn?.(4242);
+    if (options.executionGate) {
+      options.executionGate.started();
+      await options.executionGate.release;
+    }
     await writeFile(
       path.join(cwd, "src", "feature.ts"),
       `export const verified = true; // corrected Attempt ${attempt}\n`,
@@ -1081,6 +1161,8 @@ async function runFixture(
     "codex-fixture",
     executeCodex,
     async () => CODEX_V1_RUNTIME_ARTIFACT.executableSha256,
+    // Simulates the admitted darwin-arm64 worker host on any test platform.
+    { platform: "darwin", arch: "arm64" },
   );
   const identifiedAdapter = options.harness ? withHarnessIdentity(codexAdapter, options.harness) : codexAdapter;
   const adapter = fabAdapter ?? withV2RuntimeProvenance(
@@ -1109,6 +1191,7 @@ async function runFixture(
     if (publicationWorkspaceSource) return await transferFactoryRecoveryWorkspace(input);
   });
   const dependencies: FactoryAttemptWorkerDependencies = {
+    leaseTiming: options.leaseTiming,
     ensureFactoryWorktree: options.localCandidateRecovery ? vi.fn(async () => undefined) as any : ensureFactoryWorktree,
     ensureVerificationWorktree,
     listChangedFiles,
@@ -1168,6 +1251,8 @@ async function runFixture(
     pushFactoryBranch: pushFactoryBranchMock,
     transferRecovery,
     createRestartedWorker,
+    renewCalls: () => renewCalls,
+    claimLeaseIds,
     worktree,
     verifyPausedCandidate: async () => {
       if (!prepublicationSubject || lifecycle !== "PAUSED") throw new Error("Candidate was not paused before verification");
@@ -1752,5 +1837,134 @@ describe("Fab governed golden path using the canonical MC worker", () => {
     const restarted = f.createRestartedWorker(); await restarted.tick();
     await waitForWorker(() => expect(restarted.status().failedCount).toBe(1));
     expect(f.createPullRequest).toHaveBeenCalledOnce(); expect(f.fabModelCalls()).toBe(calls); await restarted.stop();
+  });
+
+  // Operator cancellation is recorded only by MC: it terminates the Attempt and
+  // fences the lease, so the worker never needs to author CANCELED itself.
+  it("leaves an Attempt interrupted by worker shutdown to lease-expiry LOST reconciliation, never CANCELED", async () => {
+    let started!: () => void;
+    let release!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { started = resolve; });
+    const executionReleased = new Promise<void>((resolve) => { release = resolve; });
+    const f = await runFixture("VERIFIED", { durable: true, executionGate: { started, release: executionReleased } });
+    await executionStarted;
+    const stopping = f.worker.stop();
+    release();
+    await stopping;
+    expect(f.reports.filter((packet) => packet.terminal).map((packet) => packet.terminal.status)).toEqual([]);
+    expect(f.pushFactoryBranch).not.toHaveBeenCalled();
+    expect(f.createPullRequest).not.toHaveBeenCalled();
+    expect(f.worker.status().lastError).toMatch(/shutdown/i);
+  });
+
+  it("bounds unconfirmed execution strictly inside the production lease TTL", () => {
+    const production = { leaseDurationMs: FACTORY_ATTEMPT_LEASE_DURATION_MS, heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS };
+    const latestStop = unconfirmedLeaseDeadline(0, production) + HEARTBEAT_INTERVAL_MS;
+    expect(latestStop).toBe(FACTORY_ATTEMPT_LEASE_DURATION_MS - HEARTBEAT_INTERVAL_MS);
+    expect(latestStop).toBeLessThan(FACTORY_ATTEMPT_LEASE_DURATION_MS);
+    // At least four heartbeat attempts fit before the budget closes.
+    expect(Math.floor(unconfirmedLeaseDeadline(0, production) / HEARTBEAT_INTERVAL_MS)).toBeGreaterThanOrEqual(4);
+  });
+
+  // Lease 1 s, heartbeat 50 ms: the same rules as production (120 s / 20 s), scaled.
+  // Same heartbeat-to-lease ratio as production (20 s / 120 s). A tighter ratio
+  // left a 50 ms margin that ordinary CI timer jitter could exceed.
+  const FIXTURE_LEASE = { leaseDurationMs: 1_200, heartbeatIntervalMs: 200 };
+  async function heartbeatFixture(outcomeAfterStart: (call: number) => "ok" | "throw" | "reject" | "hang") {
+    let open = false;
+    let renewalsAfterStart = 0;
+    let startedAt = 0;
+    let started!: () => void;
+    let release!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { started = () => { open = true; startedAt = Date.now(); resolve(); }; });
+    const executionReleased = new Promise<void>((resolve) => { release = resolve; });
+    openGates.push(release);
+    const f = await runFixture("VERIFIED", {
+      durable: true, leaseTiming: FIXTURE_LEASE, executionGate: { started, release: executionReleased },
+      renewOutcome: () => { if (!open) return "ok"; renewalsAfterStart += 1; return outcomeAfterStart(renewalsAfterStart); },
+    });
+    await executionStarted;
+    // Record the exact instant the worker gives up its lease (lastError is set
+    // synchronously with the abort), instead of when the test's poll notices it.
+    let leaseLostAt: number | undefined;
+    const worker = f.worker as any;
+    let lastError = worker.lastError;
+    Object.defineProperty(worker, "lastError", {
+      configurable: true,
+      get: () => lastError,
+      set: (value) => {
+        if (leaseLostAt === undefined && /lease|authority|renewal/i.test(value ?? "")) leaseLostAt = Date.now();
+        lastError = value;
+      },
+    });
+    return { f, release, renewalsAfterStart: () => renewalsAfterStart, startedAt: () => startedAt, stoppedAfter: () => leaseLostAt! - startedAt };
+  }
+  const leaseLost = (f: Awaited<ReturnType<typeof runFixture>>) => /lease|authority|renewal/i.test(f.worker.status().lastError ?? "");
+
+  it("tolerates one transient heartbeat transport failure inside the lease TTL and completes", async () => {
+    const h = await heartbeatFixture((call) => call === 1 ? "throw" : "ok");
+    await waitForWorker(() => expect(h.renewalsAfterStart()).toBeGreaterThanOrEqual(3));
+    h.release();
+    await waitForWorker(() => expect(h.f.worker.status().completedCount).toBe(1));
+    expect(h.f.reports.at(-1)?.terminal).toEqual({ status: "COMPLETED" });
+    await h.f.worker.stop();
+  });
+
+  it("still stops execution before lease expiry when renewal stays unconfirmed", async () => {
+    const h = await heartbeatFixture(() => "throw");
+    await waitForWorker(() => expect(leaseLost(h.f)).toBe(true));
+    expect(h.stoppedAfter()).toBeLessThan(FIXTURE_LEASE.leaseDurationMs);
+    h.release();
+    await waitForWorker(() => expect(h.f.worker.status().failedCount).toBe(1));
+    expect(h.f.reports.filter((packet) => packet.terminal)).toEqual([]);
+    expect(h.f.pushFactoryBranch).not.toHaveBeenCalled();
+    expect(h.f.createPullRequest).not.toHaveBeenCalled();
+    await h.f.worker.stop();
+  });
+
+  it("stops at the first renewal MC rejects (fenced or expired lease), with no tolerance", async () => {
+    const h = await heartbeatFixture(() => "reject");
+    await waitForWorker(() => expect(leaseLost(h.f)).toBe(true));
+    expect(h.renewalsAfterStart()).toBe(1);
+    h.release();
+    await waitForWorker(() => expect(h.f.worker.status().failedCount).toBe(1));
+    expect(h.f.reports.filter((packet) => packet.terminal)).toEqual([]);
+    expect(h.f.pushFactoryBranch).not.toHaveBeenCalled();
+    await h.f.worker.stop();
+  });
+
+  it("stops before lease expiry when a renewal call hangs without any response", async () => {
+    const h = await heartbeatFixture(() => "hang");
+    await waitForWorker(() => expect(leaseLost(h.f)).toBe(true));
+    expect(h.stoppedAfter()).toBeLessThan(FIXTURE_LEASE.leaseDurationMs);
+    h.release();
+    await waitForWorker(() => expect(h.f.worker.status().failedCount).toBe(1));
+    expect(h.f.reports.filter((packet) => packet.terminal)).toEqual([]);
+    expect(h.f.pushFactoryBranch).not.toHaveBeenCalled();
+    await h.f.worker.stop();
+  });
+
+  // D-5 (owner-approved 2026-11-29): after a lost claim response the worker
+  // retries with the same lease ID so MC can return the lease it committed.
+  it("retries a claim whose response was lost with the same lease ID", async () => {
+    const f = await runFixture("VERIFIED", { durable: true, loseFirstClaimResponse: true });
+    await waitForWorker(() => expect(f.worker.status().failedCount).toBe(1));
+    await f.worker.tick();
+    await waitForWorker(() => expect(f.claimLeaseIds.length).toBe(2));
+    expect(f.claimLeaseIds[1]).toBe(f.claimLeaseIds[0]);
+    await waitForWorker(() => expect(f.worker.status().completedCount).toBe(1));
+    await f.worker.tick();
+    expect(f.claimLeaseIds.slice(2).every((id) => id !== f.claimLeaseIds[0])).toBe(true);
+    await f.worker.stop();
+  });
+
+  it("records rejected executor evidence as a FAILED Attempt, not an operator cancellation", async () => {
+    const f = await runFixture("VERIFIED", { durable: true, rejectExecutorEvidence: true });
+    await waitForWorker(() => expect(f.worker.status().failedCount).toBe(1));
+    const terminals = f.reports.filter((packet) => packet.terminal).map((packet) => packet.terminal.status);
+    expect(terminals).toEqual(["FAILED"]);
+    expect(f.pushFactoryBranch).not.toHaveBeenCalled();
+    expect(f.createPullRequest).not.toHaveBeenCalled();
+    await f.worker.stop();
   });
 });

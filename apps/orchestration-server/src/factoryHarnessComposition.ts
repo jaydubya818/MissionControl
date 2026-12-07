@@ -1,5 +1,5 @@
 import { CodexBedrockExecutorAdapter } from "./codexBedrockExecutorAdapter.js";
-import { CodexV1ExecutorAdapter } from "./codexExecutorAdapter.js";
+import { CodexV1ExecutorAdapter, type CodexExecutionMode } from "./codexExecutorAdapter.js";
 import { DeepSeekHarnessExecutorAdapter } from "./deepseekHarnessExecutorAdapter.js";
 import type { HarnessRuntimeAdapter } from "./harnessAdapterRegistry.js";
 import { open, mkdtemp, rm } from "node:fs/promises";
@@ -17,6 +17,8 @@ import { ISOLATED_INVOCATION_MANIFEST, ISOLATED_INVOCATION_ADAPTER_ARTIFACT, ISO
 
 export interface FactoryHarnessEnablement {
   codexEnabled: boolean;
+  /** Admitted remote-sandbox image digest; makes Codex remote-only (no local execution). */
+  codexRemoteOnlyImageDigest?: string;
   codexBedrockEnabled?: boolean;
   codexBedrockRouteAdmitted?: boolean;
   deepseekEnabled: boolean;
@@ -24,13 +26,13 @@ export interface FactoryHarnessEnablement {
 }
 
 export interface FactoryHarnessAdapterFactories {
-  createCodex: () => HarnessRuntimeAdapter;
+  createCodex: (mode?: CodexExecutionMode) => HarnessRuntimeAdapter;
   createCodexBedrock?: (routeAdmitted: boolean) => HarnessRuntimeAdapter;
   createDeepSeek: () => HarnessRuntimeAdapter;
 }
 
 const DEFAULT_ADAPTER_FACTORIES: FactoryHarnessAdapterFactories = {
-  createCodex: () => new CodexV1ExecutorAdapter(),
+  createCodex: (mode) => new CodexV1ExecutorAdapter(undefined, undefined, undefined, undefined, mode),
   createCodexBedrock: (routeAdmitted) => new CodexBedrockExecutorAdapter(routeAdmitted),
   createDeepSeek: () => new DeepSeekHarnessExecutorAdapter(),
 };
@@ -47,7 +49,11 @@ export function configuredFactoryHarnessAdapters(
       enablement.codexBedrockRouteAdmitted === true,
     ));
   }
-  if (enablement.codexEnabled) adapters.push(factories.createCodex());
+  if (enablement.codexEnabled) {
+    adapters.push(factories.createCodex(enablement.codexRemoteOnlyImageDigest
+      ? { remoteOnlyImageDigest: enablement.codexRemoteOnlyImageDigest }
+      : undefined));
+  }
   if (enablement.deepseekEnabled) adapters.push(factories.createDeepSeek());
   if (enablement.legacyFactoryWorkerEnabled && adapters.length === 0) {
     throw new Error("Factory execution is enabled, but no harness adapters were explicitly configured.");
