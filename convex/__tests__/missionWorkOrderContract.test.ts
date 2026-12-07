@@ -188,27 +188,57 @@ describe("Mission WorkOrder contract compiler", () => {
     expect(JSON.stringify(contract)).not.toContain("CHECK-REQ-001");
   });
 
-  it("does not synthesize an unenforceable verifier contract for a read-only validator WorkOrder", () => {
+  const validatorBlueprint: MissionPlanBlueprintInput = {
+    ...blueprint,
+    id: "validate",
+    sequence: 2,
+    role: "VALIDATOR",
+    isMutating: false,
+    branchStrategy: undefined,
+    implementationPolicy: undefined,
+    dependsOnBlueprintIds: ["implement"],
+    estimatedCostUsd: 0.5,
+  };
+  const validatorAssertion = {
+    ...assertion,
+    sourceRequirementIds: ["REQ-001"],
+    sourceAcceptanceExpectationIds: ["AC-001"],
+    sourceVerificationExpectationIds: ["VERIFY-001"],
+  };
+
+  it("freezes an enforced, independent verification contract for a read-only validator WorkOrder", () => {
     const contract = compileMissionWorkOrderContract({
-      blueprint: {
-        ...blueprint,
-        role: "VALIDATOR",
-        isMutating: false,
-        branchStrategy: undefined,
-        implementationPolicy: undefined,
-        dependsOnBlueprintIds: ["implement"],
-      },
-      assertions: [{
-        ...assertion,
-        sourceRequirementIds: ["REQ-001"],
-        sourceAcceptanceExpectationIds: ["AC-001"],
-        sourceVerificationExpectationIds: ["VERIFY-001"],
-      }],
+      blueprint: validatorBlueprint,
+      allBlueprints: [blueprint, validatorBlueprint],
+      assertions: [validatorAssertion],
       codeScopes: [],
       spec,
     });
 
-    expect(contract).not.toHaveProperty("verificationContract");
+    expect(contract.verificationContract).toMatchObject({
+      schemaVersion: 2,
+      enforcementMode: "ENFORCED",
+      independence: { required: true, minimumBoundary: "SEPARATE_ATTEMPT" },
+      requiredRisks: [expect.objectContaining({ id: "mission:exact-candidate-integrity", severity: "MEDIUM" })],
+    });
+    expect(contract.verificationContract?.checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: "mission:independent-verification",
+        acceptanceCriterionIds: ["focused-tests"],
+        command: expect.objectContaining({ executable: "pnpm", args: ["test"], commandClass: "TEST" }),
+      }),
+      expect.objectContaining({ id: "spec:VERIFY-001" }),
+    ]));
+    // Validators stay read-only: the required budget grants no writable paths.
+    expect(contract.changeBudget).toMatchObject({
+      allowedPaths: [],
+      allowedCommandClasses: ["TEST"],
+      allowDependencyChanges: false,
+      allowSchemaChanges: false,
+      allowMigrations: false,
+      allowInfrastructureChanges: false,
+    });
+    expect(contract.changeBudget?.prohibitedCommandClasses).toEqual(expect.arrayContaining(["DESTRUCTIVE", "PUBLISH"]));
     expect(contract.metadata).toMatchObject({ specVerificationExpectationIds: ["VERIFY-001"] });
     expect(validateWorkOrderSpecification({
       title: "Validate the candidate",
@@ -216,5 +246,21 @@ describe("Mission WorkOrder contract compiler", () => {
       riskLevel: "MEDIUM",
       ...contract,
     })).toEqual({ valid: true, issues: [] });
+  });
+
+  it("refuses to compile a validator that has no approved verifier to freeze", () => {
+    expect(() => compileMissionWorkOrderContract({
+      blueprint: validatorBlueprint,
+      allBlueprints: [validatorBlueprint],
+      assertions: [validatorAssertion],
+      codeScopes: [],
+      spec,
+    })).toThrow(/cannot be released without a verification contract/);
+    expect(() => compileMissionWorkOrderContract({
+      blueprint: validatorBlueprint,
+      assertions: [validatorAssertion],
+      codeScopes: [],
+      spec,
+    })).toThrow(/no approved independent verifier/);
   });
 });
