@@ -191,7 +191,15 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
         : configurationRow;
     const referenceRow = service ? serviceInputLineageRow(lineageRow, table, service) : lineageRow;
     if (!references.has(referenceRow)) references.set(referenceRow, lineage.references(referenceRow, table));
-    for (const id of references.get(referenceRow)!) {
+    // A dependency that explicitly belongs to a Mission (typed `missionId`) or to a WorkOrder (typed `workOrderId`, e.g.
+    // its revisions and tasks) is authorized by that owner's access decision plus the edge consistency check below. Its
+    // own provenance (revision chains, receipts, evidence, traces) is history owned by the same Mission and is not
+    // re-walked, so the cost of authorizing a row does not grow with the Mission's execution history. Roots, service and
+    // application paths keep the full closure, and rows without an explicit owner keep the full bounded closure.
+    const ownerTable = (key: string) => typeof row[key] === "string" ? lineage.tableOf(row[key]) : null;
+    const ownMission = !service && !application && hasAncestor && table !== "missions"
+      ? (ownerTable("missionId") === "missions" ? row.missionId : ownerTable("workOrderId") === "workOrders" ? row.workOrderId : undefined) : undefined;
+    for (const id of ownMission ? [ownMission] : references.get(referenceRow)!) {
       const parent = await read(id);
       // Edge consistency is checked even when a completed closure visited its parent.
       if (!parent || (row.tenantId && parent.tenantId && row.tenantId !== parent.tenantId)
