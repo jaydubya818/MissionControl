@@ -24,6 +24,8 @@ hosting and spend decision (roadmap "Pending owner decision").
 | Scope | Bind that service id to one project/repository with `MISSION_CONTROL_SERVICE_BINDINGS` on the control plane (ws-GH L1, `convex/lib/serviceIdentityBinding.ts`). One worker per project also avoids the shared-capacity effect (ws-GH L4). The deployment still verifies one id/secret pair per deployment (ws-GH L1 open part) | control plane; not tested here |
 | Secrets | `MISSION_CONTROL_SERVICE_COMMAND_SECRET`, `ORCHESTRATION_API_TOKEN` as mounted files via `<NAME>_FILE`. Never in compose, env files or the image; entrypoint reads then unsets `_FILE` | entrypoint; container test greps logs for the values |
 | Transport | `CONVEX_URL` must be `https` (loopback `http` allowed for local tests), no credentials in the URL | preflight |
+| Secret rotation | `MISSION_CONTROL_SERVICE_COMMAND_SECRET_FILE` is re-read on every signed command (`serviceCommandClient.resolveServiceCommandSecret`); the entrypoint keeps this one `_FILE` variable. Replacing the mounted file takes effect with no restart. The other secrets are read once at start | `serviceCommandClient.test.ts` |
+| Known gap | Convex verifies one service id and secret per deployment (`convex/serviceCommands.ts` `authorize`), so a *dedicated* `MISSION_CONTROL_SERVICE_ID` is rejected until a per-id secret map is added (contract change, needs a deploy). See `docs/qualification/operational-dependencies.md` | not fixed here |
 | Revocation | Remove the service secret on the control plane (HMAC, 60 s envelopes); no session to expire | roadmap "Authentication" |
 | Paid/optional capabilities | Remote sandbox etc. remain off unless an operator sets them; preflight warns | preflight `PAID_CAPABILITY_ENABLED` |
 
@@ -33,6 +35,8 @@ hosting and spend decision (roadmap "Pending owner decision").
 - Each process start generates a new `sessionId` and re-registers under the same stable worker id; an in-flight Attempt of the old
   session is not resumed by the new one (control plane reclaims it). No in-place resume exists (ws-F lead).
 - SIGTERM stops the pollers, host reporter and accounting runtime, then exits 0. `stop_grace_period: 90s` leaves time to drain.
+  `FactoryAttemptWorker.stop()` aborts active Attempts but does not release their lease; the control plane reclaims after the
+  120 s expiry. Explicit lease release on shutdown belongs to the `claude/restart-recovery` work (dependency, not edited here).
 - Worker and control-plane clocks must agree: startup measures skew and fails readiness otherwise (`controlPlaneClock.ts`).
 - Persistence: `/var/lib/mc-worker` is a named volume and holds the accounting journal (`MISSION_CONTROL_ACCOUNTING_JOURNAL_DIR`);
   a durable worker refuses to start without it. `restart: unless-stopped` plus a daemon enabled at boot survives host reboot

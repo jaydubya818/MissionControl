@@ -27,7 +27,7 @@ describe("cloudWorkerPreflight", () => {
   });
 
   it("never echoes secret values in any output field", () => {
-    const r = cloudWorkerPreflight({ ...base, ORCHESTRATION_API_TOKEN: "short-secret-value" }, linux);
+    const r = cloudWorkerPreflight({ ...base, ORCHESTRATION_API_TOKEN: "short-secret-value" }, linux); // secret-scan: allow-fixture
     expect(r.errors).toContain("TOO_SHORT:ORCHESTRATION_API_TOKEN");
     expect(JSON.stringify(r)).not.toContain("short-secret-value");
     expect(JSON.stringify(cloudWorkerPreflight(base, linux))).not.toContain(secret);
