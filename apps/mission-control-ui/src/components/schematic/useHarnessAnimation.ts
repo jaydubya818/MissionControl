@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "convex/react";
+import { useGatedQuery } from "../../hooks/useGatedQuery";
 import { api } from "../../../../../convex/_generated/api";
 import type { Id } from "../../../../../convex/_generated/dataModel";
 
@@ -48,7 +48,9 @@ export interface HarnessAnimationState {
 export function useHarnessAnimation(
   projectId?: Id<"projects"> | null
 ): HarnessAnimationState {
-  const events = useQuery(
+  // Mounted by the app shell for the whole session; re-runs on every activities insert. The status label is
+  // decorative, so pause it with the tab/idle gate (last events stay; resumes on the next input).
+  const events = useGatedQuery(
     api.analytics.recentHarnessEvents,
     projectId ? { projectId, limit: 10 } : { limit: 10 }
   );

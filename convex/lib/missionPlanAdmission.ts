@@ -1,4 +1,4 @@
-import type { ExecutionRoutingResult } from "@mission-control/shared";
+import { workOrderRiskToExecutionTier, type ExecutionRoutingResult, type ExecutionRiskTier } from "@mission-control/shared";
 import { compileMissionWorkOrderContract } from "./missionWorkOrderContract";
 import {
   validateMissionPlan,
@@ -255,6 +255,35 @@ export function routeAdmissionFindings(input: {
     },
     notes: [],
   };
+}
+
+const TIER_RANK: Record<ExecutionRiskTier, number> = { GREEN: 0, YELLOW: 1, RED: 2 };
+
+/**
+ * Deterministic (`isolated-container`) Factory Versions never enter the inference routing preview
+ * (`buildExecutionRoutingPreview` skips them: "inference routing never invents a model tuple for deterministic
+ * work"), and real dispatch bypasses that preview for them as well, binding the exact Factory Version through
+ * `resolveFactoryDispatchBinding` instead. The gate must therefore judge them by the plan-attributable facts that
+ * binding enforces: the version runs the blueprint's workflow, its risk boundary covers the classified risk, and
+ * its deterministic composition is valid (callers drop versions with composition issues before calling this).
+ * Cost is not compared: deterministic reservations come from the native engineering tariff, not a model estimate.
+ */
+export function deterministicRouteCandidate(input: {
+  workflowMatches: boolean;
+  classifiedRisk: keyof typeof RISK_RANK;
+  riskBoundary: ExecutionRiskTier;
+}): RouteAdmissionCandidate {
+  const rejectionCodes: string[] = [];
+  const rejectionReasons: string[] = [];
+  if (!input.workflowMatches) {
+    rejectionCodes.push("WORKFLOW_MISMATCH");
+    rejectionReasons.push("Factory Version does not match the WorkOrder workflow.");
+  }
+  if (TIER_RANK[input.riskBoundary] < TIER_RANK[workOrderRiskToExecutionTier(input.classifiedRisk)]) {
+    rejectionCodes.push("RISK_BOUNDARY_EXCEEDED");
+    rejectionReasons.push("WorkOrder risk exceeds the Factory Version risk boundary.");
+  }
+  return { eligible: rejectionCodes.length === 0, rejectionCodes, rejectionReasons };
 }
 
 export function routeCandidatesFromResult(
