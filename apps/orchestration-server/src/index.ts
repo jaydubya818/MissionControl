@@ -66,6 +66,7 @@ import { openRouterModelRouteBinding } from "./openRouterModelRouteBinding.js";
 import { OpenRouterSandboxCredentialBroker } from "./sandboxCredentials.js";
 import { HarnessAdapterRegistry } from "./harnessAdapterRegistry.js";
 import { MissionPlanningWorker } from "./missionPlanningWorker.js";
+import { ValidatorHandoffDispatcher } from "./validatorHandoffDispatcher.js";
 import {
   ConvexGovernedInferenceLedger,
   GovernedInferenceGateway,
@@ -374,6 +375,15 @@ const factoryBootstrap = optionalExecutionConfiguration("FACTORY_BOOTSTRAP_INVAL
     undefined,
     tryAcquireFactoryWorkerSlot,
   );
+  // Starts the verification of a validator WorkOrder once a human has accepted its predecessor (never earlier, never
+  // on its own authority). Opt out with VALIDATOR_HANDOFF_DISPATCH=off.
+  const validatorHandoffDispatcher = new ValidatorHandoffDispatcher(
+    client,
+    !factoryConfigurationConflict && Boolean(FACTORY_WORKER_SCOPE)
+      && process.env.VALIDATOR_HANDOFF_DISPATCH?.trim().toLowerCase() !== "off",
+    FACTORY_WORKER_SCOPE,
+    () => factoryAttemptWorker.wake(),
+  );
   const factoryHostReporter = FACTORY_WORKER_SCOPE
     ? new FactoryHostReporter(client, {
         projectId: FACTORY_WORKER_SCOPE.projectId,
@@ -424,11 +434,12 @@ const factoryBootstrap = optionalExecutionConfiguration("FACTORY_BOOTSTRAP_INVAL
         onError: (error) => console.error("[orchestration] Factory host report failed:", error),
       })
     : null;
-  return { factoryHarnessRegistry, factoryAttemptWorker, missionPlanningWorker, factoryHostReporter, scope: FACTORY_WORKER_SCOPE };
+  return { factoryHarnessRegistry, factoryAttemptWorker, missionPlanningWorker, validatorHandoffDispatcher, factoryHostReporter, scope: FACTORY_WORKER_SCOPE };
 }, executionConfigurationErrors);
 const factoryHarnessRegistry = factoryBootstrap?.factoryHarnessRegistry ?? new HarnessAdapterRegistry([]);
 const factoryAttemptWorker = factoryBootstrap?.factoryAttemptWorker ?? new FactoryAttemptWorker(client, factoryHarnessRegistry, false);
 const missionPlanningWorker = factoryBootstrap?.missionPlanningWorker ?? new MissionPlanningWorker(client, factoryHarnessRegistry, false, undefined, undefined);
+const validatorHandoffDispatcher = factoryBootstrap?.validatorHandoffDispatcher ?? new ValidatorHandoffDispatcher(client, false, undefined);
 const factoryHostReporter = factoryBootstrap?.factoryHostReporter ?? null;
 const FACTORY_WORKER_SCOPE = factoryBootstrap?.scope;
 const coordinator = new CoordinatorLoop({ pollIntervalMs: TICK_INTERVAL_MS });
@@ -690,6 +701,7 @@ app.get("/health", (c) => {
     activeAgents: Array.from(activeAgents.keys()),
     factoryAttemptWorker: factoryAttemptWorker.status(),
     missionPlanningWorker: missionPlanningWorker.status(),
+    validatorHandoffDispatcher: validatorHandoffDispatcher.status(),
     codexFactoryWorker: CODEX_FACTORY_WORKER_ENABLED ? "enabled" : "disabled",
     shadowProviderOnly: SHADOW_PROVIDER_ONLY,
   });
@@ -747,6 +759,7 @@ app.get("/status", (c) => {
     accountingDelivery: accountingRuntime.status(),
     executionConfigurationErrors,
     missionPlanningWorker: missionPlanningWorker.status(),
+    validatorHandoffDispatcher: validatorHandoffDispatcher.status(),
   });
 });
 
@@ -759,6 +772,11 @@ app.post("/tick", async (c) => {
 app.post("/runs/factory-worker/tick", async (c) => {
   await factoryAttemptWorker.tick();
   return c.json({ success: true, status: factoryAttemptWorker.status() });
+});
+
+app.post("/runs/validator-handoff/tick", async (c) => {
+  const result = await validatorHandoffDispatcher.tick();
+  return c.json({ success: true, result, status: validatorHandoffDispatcher.status() });
 });
 
 app.post("/runs/planning-worker/tick", async (c) => {
@@ -894,6 +912,7 @@ app.post("/workorders/:workOrderId/dispatch", async (c) => {
     const result = await client.action(ConvexActions.serviceCommands.dispatchWorkOrder as any, command);
     factoryAttemptWorker.wake();
     missionPlanningWorker.wake();
+    validatorHandoffDispatcher.wake();
     if ((result as any)?.reason === "routing-exhausted") {
       return c.json(
         {
@@ -1903,6 +1922,7 @@ export async function startFactoryExecution(): Promise<boolean> {
       await factoryHostReporter.start();
       factoryAttemptWorker.start();
       missionPlanningWorker.start();
+      validatorHandoffDispatcher.start();
       factoryExecutionReadiness = "READY";
       return true;
     }
@@ -1967,7 +1987,7 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
     console.log("\n[orchestration] Shutting down...");
     if (tickTimer) clearTimeout(tickTimer);
     factoryHostReporter?.stop();
-    await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), accountingRuntime.stop()]);
+    await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), validatorHandoffDispatcher.stop(), accountingRuntime.stop()]);
     await Promise.all(factoryHarnessRegistry.registrations().map(({ adapter }) =>
       (adapter as { dispose?: () => Promise<void> }).dispose?.()));
     for (const [name] of activeAgents) {
@@ -1984,7 +2004,7 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
     console.log("\n[orchestration] SIGTERM received, shutting down...");
     if (tickTimer) clearTimeout(tickTimer);
     factoryHostReporter?.stop();
-    await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), accountingRuntime.stop()]);
+    await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), validatorHandoffDispatcher.stop(), accountingRuntime.stop()]);
     await Promise.all(factoryHarnessRegistry.registrations().map(({ adapter }) =>
       (adapter as { dispose?: () => Promise<void> }).dispose?.()));
     process.exit(0);

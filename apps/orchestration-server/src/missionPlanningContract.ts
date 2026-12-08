@@ -216,6 +216,8 @@ export function generationPrompt(inputSnapshot: unknown, researchPacket: Plannin
     "Do not use web search, network fetches, external memory, provider APIs, file writes, Git mutation, or process backgrounding.",
     "Use only workflow IDs and versions present in the frozen input. Keep WorkOrders bounded, sequenced, dependency-valid, and directly tied to assertions.",
     "Every mutating WorkOrder needs a concrete branch strategy, approved verification commands, independent verification, bounded files/lines/cost/attempts/time, and a stop condition.",
+    "Every WorkOrder (workers and validators) needs a numeric estimatedCostUsd that does not exceed its implementation maxCostUsd; a null estimate is rejected before the plan is shown to the owner.",
+    "Declare riskLevel honestly: scope touching authentication, schema, dependencies beyond a narrow allowance, production, secrets, payments or more than 20 files / 1,000 lines is classified higher by the system and a lower declaration is rejected.",
     "Validator WorkOrders must be read-only and depend on an earlier WorkOrder. Never grant the planner submission, approval, execution, verification, publication, merge, or acceptance authority.",
     "Use null for optional scalar/object fields required by the output contract. Return only mission-plan-candidate/v1 JSON.",
     "",
@@ -416,6 +418,11 @@ function candidatePlanIssues(plan: any, inputSnapshot: any) {
       if (!hasVerifierSource) issues.push(`validator-verifier-source-missing:${blueprint.id}`);
       if (blueprint.estimatedCostUsd === null || blueprint.estimatedCostUsd === undefined) issues.push(`validator-cost-missing:${blueprint.id}`);
     }
+    // Route admission refuses an unknown estimate under a hard budget (BUDGET_ESTIMATE_UNKNOWN) and an estimate above
+    // the approved WorkOrder cap (BUDGET_EXCEEDED). Both used to surface only at dispatch, after plan approval.
+    if (blueprint.role !== "VALIDATOR" && (blueprint.estimatedCostUsd === null || blueprint.estimatedCostUsd === undefined)) issues.push(`worker-cost-missing:${blueprint.id}`);
+    const costCap = blueprint.implementationPolicy?.maxCostUsd;
+    if (typeof blueprint.estimatedCostUsd === "number" && typeof costCap === "number" && blueprint.estimatedCostUsd > costCap) issues.push(`cost-exceeds-cap:${blueprint.id}`);
     if (blueprint.isMutating && (!blueprint.branchStrategy || !blueprint.implementationPolicy?.allowedCommands.length || !blueprint.implementationPolicy.independentVerification)) issues.push(`mutation-policy-invalid:${blueprint.id}`);
     if (!blueprint.assertionIds.length || blueprint.assertionIds.some((id: string) => !assertionSet.has(id))) issues.push(`assertion-link-invalid:${blueprint.id}`);
     blueprint.assertionIds.forEach((id: string) => covered.add(id));

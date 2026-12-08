@@ -232,6 +232,8 @@ import type * as lib_missionIntentContributionValidators from "../lib/missionInt
 import type * as lib_missionIntentContributions from "../lib/missionIntentContributions.js";
 import type * as lib_missionLineage from "../lib/missionLineage.js";
 import type * as lib_missionPlan from "../lib/missionPlan.js";
+import type * as lib_missionPlanAdmission from "../lib/missionPlanAdmission.js";
+import type * as lib_missionPlanRouteAdmission from "../lib/missionPlanRouteAdmission.js";
 import type * as lib_missionPlanningRunState from "../lib/missionPlanningRunState.js";
 import type * as lib_missionPromptScheduling from "../lib/missionPromptScheduling.js";
 import type * as lib_missionScopedFunctions from "../lib/missionScopedFunctions.js";
@@ -306,6 +308,7 @@ import type * as lib_taskAuthority from "../lib/taskAuthority.js";
 import type * as lib_taskEvents from "../lib/taskEvents.js";
 import type * as lib_taskProjection from "../lib/taskProjection.js";
 import type * as lib_taskWorkflowState from "../lib/taskWorkflowState.js";
+import type * as lib_validatorHandoff from "../lib/validatorHandoff.js";
 import type * as lib_verificationPersistence from "../lib/verificationPersistence.js";
 import type * as lib_workOrderCompat from "../lib/workOrderCompat.js";
 import type * as lib_workOrderCreate from "../lib/workOrderCreate.js";
@@ -663,6 +666,8 @@ declare const fullApi: ApiFromModules<{
   "lib/missionIntentContributions": typeof lib_missionIntentContributions;
   "lib/missionLineage": typeof lib_missionLineage;
   "lib/missionPlan": typeof lib_missionPlan;
+  "lib/missionPlanAdmission": typeof lib_missionPlanAdmission;
+  "lib/missionPlanRouteAdmission": typeof lib_missionPlanRouteAdmission;
   "lib/missionPlanningRunState": typeof lib_missionPlanningRunState;
   "lib/missionPromptScheduling": typeof lib_missionPromptScheduling;
   "lib/missionScopedFunctions": typeof lib_missionScopedFunctions;
@@ -737,6 +742,7 @@ declare const fullApi: ApiFromModules<{
   "lib/taskEvents": typeof lib_taskEvents;
   "lib/taskProjection": typeof lib_taskProjection;
   "lib/taskWorkflowState": typeof lib_taskWorkflowState;
+  "lib/validatorHandoff": typeof lib_validatorHandoff;
   "lib/verificationPersistence": typeof lib_verificationPersistence;
   "lib/workOrderCompat": typeof lib_workOrderCompat;
   "lib/workOrderCreate": typeof lib_workOrderCreate;

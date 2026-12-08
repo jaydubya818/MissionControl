@@ -9,7 +9,8 @@ const BASE = "a".repeat(40);
 const CANDIDATE = "b".repeat(40);
 const TREE = "c".repeat(40);
 
-function fixture(over: { predecessorState?: string; validatorContract?: boolean; validatorRole?: string; missionId?: string } = {}) {
+function fixture(over: { predecessorState?: string; validatorContract?: boolean; validatorRole?: string; missionId?: string;
+  changeBudget?: boolean; missionSpentUsd?: number } = {}) {
   let sequence = 1;
   const base = createPrepublicationGitVerificationSubject({ version: 2, kind: "GIT_CANDIDATE",
     workOrderId: "wo-1", workOrderRevisionNumber: 5, verificationContractDigest: C1,
@@ -18,6 +19,10 @@ function fixture(over: { predecessorState?: string; validatorContract?: boolean;
     rawDiffSha256: `sha256:${"9".repeat(64)}`, baseRef: "main", headRef: "mc/wo-1" } as any);
   const tables: Record<string, Row[]> = {
     tenants: [{ _id: "tenant-1", active: true }],
+    missions: [{ _id: "mission-1", tenantId: "tenant-1", projectId: "project-1", state: "AWAITING_VALIDATION",
+      executionPolicy: "SERIAL_MUTATIONS", currentPlanId: "plan-1", correctiveIterations: 0, maxCorrectiveIterations: 2,
+      budgetUsd: 10, spentUsd: over.missionSpentUsd ?? 1 }],
+    missionPlans: [{ _id: "plan-1", status: "APPROVED" }],
     projects: [{ _id: "project-1", tenantId: "tenant-1" }],
     workOrders: [
       { _id: "wo-1", tenantId: "tenant-1", projectId: "project-1", repositoryId: "repo-1", missionId: "mission-1",
@@ -27,7 +32,8 @@ function fixture(over: { predecessorState?: string; validatorContract?: boolean;
       { _id: "wo-2", tenantId: "tenant-1", projectId: "project-1", repositoryId: "repo-1",
         missionId: over.missionId ?? "mission-1", missionRole: over.validatorRole ?? "VALIDATOR", state: "READY",
         currentRevisionNumber: 2, currentRevisionId: "rev-2", approvalStatus: "APPROVED", ownerMemberId: "member-1",
-        riskLevel: "MEDIUM", requiredApprovals: [], isMutating: false, qualityContractDigest: C2,
+        riskLevel: "MEDIUM", requiredApprovals: [], isMutating: false, qualityContractDigest: C2, releasedAt: 1,
+        ...(over.changeBudget === false ? {} : { changeBudget: { maxFiles: 0 } }),
         ...(over.validatorContract === false ? {} : {
           verificationContract: { schemaVersion: 2, enforcementMode: "ENFORCED" }, verificationContractDigest: C2 }),
         acceptanceCriteria: [] },
@@ -115,6 +121,14 @@ describe("validator verification of an accepted predecessor candidate", () => {
     const adoption = f.tables.workflowRuns.find(r => r.metadata?.validatorCandidateAdoption);
     expect(adoption).toBeDefined();
     expect(f.tables.workflowEvents?.some((e: any) => e.actor === "service:orchestration-server") ?? true).toBe(true);
+    const noBudget = fixture({ changeBudget: false });
+    await expect(verifyAcceptedCandidateHandler(noBudget.ctx, args, noBudget.schedule as any, "service:orchestration-server"))
+      .rejects.toThrow(/change budget/i);
+    const exhausted = fixture({ missionSpentUsd: 10 });
+    await expect(verifyAcceptedCandidateHandler(exhausted.ctx, args, exhausted.schedule as any, "service:orchestration-server"))
+      .rejects.toThrow(/mission-budget-exhausted/);
+    expect(noBudget.scheduled).toHaveLength(0);
+    expect(exhausted.scheduled).toHaveLength(0);
     const unaccepted = fixture({ predecessorState: "AWAITING_VERIFICATION" });
     await expect(verifyAcceptedCandidateHandler(unaccepted.ctx, args, unaccepted.schedule as any, "service:orchestration-server"))
       .rejects.toThrow(/accepted/i);

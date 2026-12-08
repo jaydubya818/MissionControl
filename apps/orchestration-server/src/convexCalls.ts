@@ -54,6 +54,7 @@ export const ConvexActions = {
     ingestGithubPrEvidence: "serviceCommands:ingestGithubPrEvidence",
     dispatchWorkOrder: "serviceCommands:dispatchWorkOrder",
     verifyAcceptedCandidate: "serviceCommands:verifyAcceptedCandidate",
+    listValidatorHandoffs: "serviceCommands:listValidatorHandoffs",
     requestWorkOrderRevision: "serviceCommands:requestWorkOrderRevision",
     ingestReceiptPacket: "serviceCommands:ingestReceiptPacket",
     claimFactoryAttempt: "serviceCommands:claimFactoryAttempt",
