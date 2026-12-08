@@ -118,8 +118,9 @@ describe("at-most-once Attempt execution after lease expiry", () => {
     expect(attempt(s).lease).toBeUndefined();
     expect(lostEvents(s)).toHaveLength(1);
     expect(lostEvents(s)[0]).toMatchObject({ eventType: "RUN_FAILED", errorCategory: "FACTORY_WORKER_LOST" });
-    // The follow-up scheduled to sync the WorkOrder outcome was queued exactly once.
-    expect(s.scheduled).toHaveLength(1);
+    // The follow-ups (WorkOrder outcome sync, restart-continuation decision) were each queued exactly once.
+    expect(s.scheduled).toHaveLength(2);
+    expect(s.scheduled.map((call: any) => call[2]).filter((args: any) => args.eventType === "RUN_FAILED")).toHaveLength(1);
   });
 
   it("the former holder is fenced: its renewal and a replay of its lease ID are refused after LOST", async () => {

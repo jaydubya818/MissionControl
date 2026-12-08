@@ -829,6 +829,7 @@ async function runFixture(
     rejectExecutorEvidence?: boolean;
     leaseTiming?: { leaseDurationMs: number; heartbeatIntervalMs: number };
     renewOutcome?: (call: number) => "ok" | "throw" | "reject" | "hang";
+    failInterruptionDelivery?: boolean;
     loseFirstClaimResponse?: boolean;
   } = {},
 ) {
@@ -1070,6 +1071,10 @@ async function runFixture(
         } : leasedClaim;
       }
       reports.push(payload.packet);
+      if (payload.packet.interruption) {
+        if (options.failInterruptionDelivery) throw new Error("Controlled interruption delivery failure");
+        return { accepted: true, interrupted: true, disposition: "INTERRUPTED" };
+      }
       if (options.rejectExecutorEvidence && !payload.packet.terminal && payload.packet.events?.length === 1
         && /^factory:.*:executor:/.test(String(payload.packet.events[0]?.idempotencyKey ?? ""))) {
         return { accepted: false };
@@ -1841,7 +1846,7 @@ describe("Fab governed golden path using the canonical MC worker", () => {
 
   // Operator cancellation is recorded only by MC: it terminates the Attempt and
   // fences the lease, so the worker never needs to author CANCELED itself.
-  it("leaves an Attempt interrupted by worker shutdown to lease-expiry LOST reconciliation, never CANCELED", async () => {
+  it("announces a graceful shutdown as INTERRUPTED while it still holds the lease, never CANCELED or FAILED", async () => {
     let started!: () => void;
     let release!: () => void;
     const executionStarted = new Promise<void>((resolve) => { started = resolve; });
@@ -1852,9 +1857,40 @@ describe("Fab governed golden path using the canonical MC worker", () => {
     release();
     await stopping;
     expect(f.reports.filter((packet) => packet.terminal).map((packet) => packet.terminal.status)).toEqual([]);
+    expect(f.reports.filter((packet) => packet.interruption)).toEqual([
+      { interruption: { kind: "GRACEFUL_SHUTDOWN", reason: expect.stringMatching(/shut down/) } },
+    ]);
+    // Nothing was published and the candidate workspace was left for the replacement and for inspection.
     expect(f.pushFactoryBranch).not.toHaveBeenCalled();
     expect(f.createPullRequest).not.toHaveBeenCalled();
-    expect(f.worker.status().lastError).toMatch(/shutdown/i);
+    expect(f.worker.status().lastError).toMatch(/shutdown.*INTERRUPTED/i);
+    expect(f.worker.status().activeRunIds).toEqual([]);
+  });
+
+  it("falls back to lease expiry (LOST) when the interruption cannot be delivered, still never CANCELED", async () => {
+    let started!: () => void;
+    let release!: () => void;
+    const executionStarted = new Promise<void>((resolve) => { started = resolve; });
+    const executionReleased = new Promise<void>((resolve) => { release = resolve; });
+    const f = await runFixture("VERIFIED", { durable: true, failInterruptionDelivery: true, executionGate: { started, release: executionReleased } });
+    await executionStarted;
+    const stopping = f.worker.stop();
+    release();
+    await stopping;
+    expect(f.reports.filter((packet) => packet.terminal)).toEqual([]);
+    expect(f.reports.filter((packet) => packet.interruption)).toHaveLength(1);
+    expect(f.pushFactoryBranch).not.toHaveBeenCalled();
+    expect(f.worker.status().lastError).toMatch(/shutdown.*left to expire/i);
+  });
+
+  it("does not announce an interruption when the lease was already lost (the sweeper owns that case)", async () => {
+    const h = await heartbeatFixture(() => "reject");
+    await waitForWorker(() => expect(leaseLost(h.f)).toBe(true));
+    const stopping = h.f.worker.stop();
+    h.release();
+    await stopping;
+    expect(h.f.worker.status().failedCount).toBe(1);
+    expect(h.f.reports.filter((packet) => packet.interruption)).toEqual([]);
   });
 
   it("bounds unconfirmed execution strictly inside the production lease TTL", () => {

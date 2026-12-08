@@ -5518,6 +5518,8 @@ export const schemaTablesPartTwo = {
     runtimeDisposition: v.optional(v.union(
       v.literal("RETRYABLE"),
       v.literal("LOST"),
+      // A worker announced its own graceful stop; distinct from a lease that silently expired (LOST).
+      v.literal("INTERRUPTED"),
       v.literal("CANCELLED"),
       v.literal("FAILED"),
       v.literal("RECOVERABLE")

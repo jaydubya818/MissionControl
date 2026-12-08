@@ -190,17 +190,24 @@ export function evaluateDrill(bundle) {
     `T0=${T0}; last lease.heartbeatAt=${postHeartbeat ?? "cleared"}`, [{ table: "workflowRuns", id: target.attemptId }]));
 
   const detectedAt = attempt?.completedAt;
+  // A graceful stop (SIGTERM) is announced by the lease holder before expiry; a crash can only be detected after it.
+  const graceful = attempt?.runtimeDisposition === "INTERRUPTED";
+  const fenceAt = graceful ? detectedAt : lastExpiry;
   results.push(check("detect",
-    attempt?.status === "FAILED" && detectedAt >= lastExpiry,
+    attempt?.status === "FAILED" && (graceful ? detectedAt >= T0 : detectedAt >= lastExpiry),
     attempt?.status === "FAILED"
       ? `closed at ${detectedAt}; last lease expiry ${lastExpiry}; detection latency after expiry ${detectedAt - lastExpiry} ms`
       : `Attempt is ${attempt?.status ?? "missing"}; not yet detected`,
     [{ table: "workflowRuns", id: target.attemptId }]));
 
+  const closeKey = graceful ? "factory-worker-interrupted" : "factory-worker-lost";
   const lostEvents = eventsOf(target.attemptId).filter((event) =>
-    String(event.idempotencyKey ?? "").startsWith(`factory-worker-lost:${target.runId}:`));
+    String(event.idempotencyKey ?? "").startsWith(`${closeKey}:${target.runId}:`));
+  // The interruption record is the durable proof of ownership and of the exact last checkpoint (when present).
+  const record = attempt?.metadata?.interruption;
+  const recordOk = record === undefined || (record.holder?.leaseId === target.leaseId && Boolean(record.lastCheckpoint) && record.workspace === "PRESERVED_FOR_RECOVERY");
   results.push(check("recover",
-    attempt?.status === "FAILED" && attempt.runtimeDisposition === "LOST" && !attempt.lease
+    attempt?.status === "FAILED" && ["LOST", "INTERRUPTED"].includes(attempt.runtimeDisposition) && !attempt.lease && recordOk
       && lostEvents.length === 1 && lostEvents[0].eventType === "RUN_FAILED" && lostEvents[0].errorCategory === "FACTORY_WORKER_LOST"
       && lostEvents[0].metadata?.priorLeaseId === target.leaseId,
     `status=${attempt?.status} disposition=${attempt?.runtimeDisposition} leaseCleared=${!attempt?.lease} lostEvents=${lostEvents.length}`,
@@ -209,12 +216,12 @@ export function evaluateDrill(bundle) {
   const claims = eventsOf(target.attemptId).filter(isClaim);
   const distinctLeases = new Set(claims.map((event) => event.idempotencyKey));
   const workerEventsAfterExpiry = eventsOf(target.attemptId).filter((event) =>
-    event._creationTime > lastExpiry && event.actor !== "service:factory-control-plane");
+    event._creationTime > fenceAt && event.actor !== "service:factory-control-plane" && !String(event.actor ?? "").startsWith("service:factory-restart-recovery"));
   const artifactsAfterExpiry = rowsOf(after, "runArtifacts").filter((artifact) =>
-    String(artifact.workflowRunId) === target.attemptId && artifact._creationTime > lastExpiry);
+    String(artifact.workflowRunId) === target.attemptId && artifact._creationTime > fenceAt);
   const acceptedLate = rowsOf(after, "serviceCommandReceipts").filter((receipt) =>
     String(receipt.workflowRunId) === target.attemptId && ["attempts.renew", "attempts.report"].includes(receipt.capability)
-    && receipt.receivedAt > lastExpiry && receipt.status === "SUCCEEDED");
+    && receipt.receivedAt > fenceAt && receipt.status === "SUCCEEDED");
   const replayed = rowsOf(after, "serviceCommandReceipts").filter((receipt) =>
     receipt.replayDetectedAt !== undefined && String(receipt.workflowRunId) === target.attemptId);
   results.push(check("duplicate-protection",
@@ -261,8 +268,8 @@ export function evaluateDrill(bundle) {
     verification ? [{ table: "workflowRuns", id: idOf(verification) }] : []));
 
   // The counter cannot be gamed by forgetting to log: a retry or dispatch that the control plane itself records as
-  // HUMAN-initiated counts even when the ledger has no matching entry. (There is no automatic continuation of a LOST
-  // Attempt on a persistent worker today, so a drill that reaches `retry` normally records exactly this one.)
+  // HUMAN-initiated counts even when the ledger has no matching entry. (A restart continuation is recorded with
+  // actorType SYSTEM and needs no intervention; a human retry is the one intervention a manual recovery costs.)
   const ledger = [...(bundle?.interventions ?? [])];
   const humanRetry = retryEvent?.actorType === "HUMAN";
   const ledgerHasRetry = ledger.some((entry) => ["MANUAL_RETRY", "MANUAL_DISPATCH"].includes(entry.kind));
@@ -311,7 +318,7 @@ export const CAPTURE_FIELDS = Object.freeze({
     "failureCode", "lease", "cancellationRequestedAt", "factoryContinuation", "executionManifestDigest", "verificationAttemptBinding",
     "metadata.retryOfWorkflowRunId", "metadata.retryOfRunId", "metadata.retryReason", "verificationSubject.digest"],
   runEvents: ["_id", "_creationTime", "workflowRunId", "idempotencyKey", "eventType", "sequenceNumber", "actor", "status", "errorCategory",
-    "metadata.disposition", "metadata.priorLeaseId", "metadata.priorWorkerId", "metadata.priorWorkerSessionId", "metadata.workspaceCleanup"],
+    "metadata.disposition", "metadata.interruption", "metadata.restartContinuation", "metadata.priorLeaseId", "metadata.priorWorkerId", "metadata.priorWorkerSessionId", "metadata.workspaceCleanup"],
   runArtifacts: ["_id", "_creationTime", "workflowRunId", "idempotencyKey", "artifactType", "name", "contentHash", "createdAt"],
   serviceCommandReceipts: ["_id", "_creationTime", "workflowRunId", "capability", "commandId", "status", "reason", "receivedAt", "completedAt",
     "attemptCount", "replayDetectedAt"],

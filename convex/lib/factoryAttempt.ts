@@ -126,7 +126,7 @@ export interface FactoryAttemptWorkerIdentity {
   generation: number;
 }
 
-export type FactoryAttemptDisposition = "RETRYABLE" | "LOST" | "CANCELLED" | "FAILED" | "RECOVERABLE";
+export type FactoryAttemptDisposition = "RETRYABLE" | "LOST" | "INTERRUPTED" | "CANCELLED" | "FAILED" | "RECOVERABLE";
 
 export type FactoryExecutorProcessState = "NOT_STARTED" | "RUNNING" | "TERMINATED" | "UNKNOWN";
 

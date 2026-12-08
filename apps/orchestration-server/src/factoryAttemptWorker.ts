@@ -583,6 +583,7 @@ export class FactoryAttemptWorker {
       });
     }, timing.heartbeatIntervalMs);
 
+    let interruptionReleased: boolean | undefined;
     const report = async (packet: any) => {
       if (packet?.terminal) {
         clearInterval(heartbeat);
@@ -606,10 +607,23 @@ export class FactoryAttemptWorker {
         // shutdown or an evidence failure, never an operator cancellation.
         const { terminal, ...evidence } = packet;
         if (this.stopped) {
-          // Leave the lease to expire: MC then classifies the Attempt LOST and
-          // requires a replacement (remote backends: RETRYABLE_INFRA).
           if (Object.keys(evidence).length) await send(evidence);
-          throw new Error("Worker shutdown interrupted the Attempt; its lease is left to expire for LOST reconciliation.");
+          // Announce the stop while this worker still holds the lease: MC records the Attempt
+          // INTERRUPTED with its exact last checkpoint, keeps the workspace, and queues the
+          // policy-governed continuation. If the announcement cannot be delivered the lease is
+          // left to expire and the sweeper closes it as LOST, as before.
+          // The unwinding executor can reach this point more than once; announce exactly once.
+          if (interruptionReleased === undefined) {
+            try {
+              const response = await send({ interruption: { kind: "GRACEFUL_SHUTDOWN", reason: "The worker was asked to shut down." } });
+              interruptionReleased = response?.interrupted === true;
+            } catch {
+              interruptionReleased = false;
+            }
+          }
+          throw new Error(interruptionReleased
+            ? "Worker shutdown interrupted the Attempt; its lease was released as INTERRUPTED."
+            : "Worker shutdown interrupted the Attempt; its lease is left to expire for LOST reconciliation.");
         }
         return await send({ ...evidence, terminal: { ...terminal, status: "FAILED" } });
       }
