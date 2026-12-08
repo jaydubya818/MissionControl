@@ -1,4 +1,4 @@
-import { CODEX_V1_HARNESS_MANIFEST, CODEX_V1_RUNTIME_ARTIFACT, harnessCapabilityManifestDigest, harnessRuntimeArtifactDigest } from "@mission-control/workflow-engine";
+import { CODEX_V1_HARNESS_MANIFEST, CODEX_V1_RUNTIME_ARTIFACT, harnessCapabilityManifestDigest, harnessRuntimeArtifactDigest } from "@mission-control/workflow-engine/harness-contract";
 import { computeCanonicalHash } from "../../lib/genomeHash";
 import { exactModelRouteDigest, exactModelRouteQualificationSnapshot, exactModelRouteSnapshot, modelRouteQualificationDigest } from "../../lib/modelRouteAdmission";
 
