@@ -85,6 +85,30 @@ describe("evaluateDrill", () => {
     expect(result.failed).toContain(expected);
   });
 
+  it("passes a graceful SIGTERM recovery closed before lease expiry, with an automatic (SYSTEM) continuation and zero interventions", () => {
+    const bundle = passingBundle();
+    const closedAt = T0 + 3_000; // long before EXPIRY
+    Object.assign(bundle.after.workflowRuns[0], { runtimeDisposition: "INTERRUPTED", completedAt: closedAt,
+      metadata: { interruption: { kind: "GRACEFUL_SHUTDOWN", holder: { leaseId: "lease-a" }, lastCheckpoint: { eventsObserved: 3 }, workspace: "PRESERVED_FOR_RECOVERY" } } });
+    Object.assign(bundle.after.runEvents[1], { idempotencyKey: "factory-worker-interrupted:factory-attempt-1:lease-a", _creationTime: closedAt });
+    bundle.after.workflowRuns[1]._creationTime = closedAt + 1_000;
+    bundle.after.runEvents.push({ _id: "ev-cont", workflowRunId: "run-doc-1", idempotencyKey: "restart-continuation:run-doc-1",
+      actor: "service:factory-restart-recovery", _creationTime: closedAt + 500 });
+    const result = evaluateDrill(bundle);
+    expect(result.failed).toEqual([]);
+    expect(result.interventions.humanInterventions).toBe(0);
+    // ...and a worker report accepted after the closure is still a duplicate-execution failure.
+    bundle.after.serviceCommandReceipts[1] = { _id: "rc-3", workflowRunId: "run-doc-1", capability: "attempts.report", status: "SUCCEEDED", receivedAt: closedAt + 10 };
+    expect(evaluateDrill(bundle).failed).toContain("duplicate-protection");
+  });
+
+  it("a graceful interruption without its holder and last-checkpoint record does not pass recovery", () => {
+    const bundle = passingBundle();
+    Object.assign(bundle.after.workflowRuns[0], { runtimeDisposition: "INTERRUPTED", completedAt: T0 + 3_000, metadata: { interruption: { holder: { leaseId: "other" } } } });
+    bundle.after.runEvents[1].idempotencyKey = "factory-worker-interrupted:factory-attempt-1:lease-a";
+    expect(evaluateDrill(bundle).failed).toContain("recover");
+  });
+
   it("derives a human intervention from a HUMAN-initiated retry even when the ledger is empty, and does not double count", () => {
     const bundle = passingBundle();
     bundle.after.workOrderEvents[0].actorType = "HUMAN";

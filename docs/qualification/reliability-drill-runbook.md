@@ -160,3 +160,33 @@ New tests (this branch), real handlers throughout:
   reports CANCELED for the in-flight Attempt; it leaves the lease to expire (up to 120 s) and Mission Control then
   classifies it LOST. Any graceful restart of the live worker therefore costs the running Attempt and needs a
   replacement Attempt. This is intended, but it is a change in what a routine restart does.
+
+## 7. Restart-recovery drill (issue #254): graceful restart must not lose the Attempt
+
+Behavior since this change (see the PR for the coordinated-restart note): a worker that receives SIGTERM sends one
+typed `GRACEFUL_SHUTDOWN` interruption while it still holds the lease. Control plane records the Attempt FAILED with
+`runtimeDisposition: INTERRUPTED`, `metadata.interruption` (holder identity, exact last checkpoint, interrupted-portion
+time and cost, workspace `PRESERVED_FOR_RECOVERY`), and queues a continuation decision. A crash is closed as `LOST` by the
+event-driven lost-lease sweeper at `lease.expiresAt + 5 s` (no claim needed). The decision dispatches one replacement
+Attempt (`actorType SYSTEM`, `restart-continuation:<attemptId>` event, no human approval) only inside the frozen Factory
+budget; otherwise it records `HUMAN_INTERVENTION_REQUESTED` with the denial reason. The replacement's candidate still goes
+through a fresh Verification Attempt; an interrupted Verification Attempt is re-bound to the same candidate SHA.
+
+**Isolated workload only.** Run on a throwaway qualification repository and WorkOrder that nobody depends on, with its own
+worker registration, never on the WO-002 verification Attempt or its worker. Pre-conditions: the Convex deployment carrying
+this change (schema widened with `INTERRUPTED`), a worker started from this branch, a Factory version whose `budget` allows
+at least two Attempts, and `--i-own-this-workload` given by the owner of that workload.
+
+| # | Scenario | Command | Expected verdict |
+| --- | --- | --- | --- |
+| 1 | Graceful restart | `reliability-drill.mjs run --scenario stop-worker-mid-attempt ...` then start the worker again | Attempt `INTERRUPTED` within seconds of the signal, replacement Attempt by `SYSTEM`, `humanInterventions: 0` |
+| 2 | Crash, worker returns | `--scenario kill-worker-mid-attempt`, restart worker after expiry | `LOST` closed by sweeper (completedAt - expiry about 5 s) before the restart, one replacement |
+| 3 | Crash, worker never returns | `--scenario kill-worker-mid-attempt`, leave the worker stopped | `LOST` still recorded with no claim; replacement stays PENDING (nothing to run it) |
+| 4 | Zombie | `--scenario partition-worker-past-lease` | Resumed worker fenced; no accepted renew or report after closure |
+| 5 | Budget | Set the version budget `maxAttempts: 1` on the isolated workload first, then scenario 1 | Denied (`MAX_ATTEMPTS_EXHAUSTED`), `HUMAN_INTERVENTION_REQUESTED`, no second Attempt |
+| 6 | Stale revision | Revise the WorkOrder between interruption and the decision (hold the worker down) | Denied (`WORK_ORDER_REVISION_CHANGED`), nothing dispatched |
+
+Procedure per scenario: `plan` (dry run), `run ... --execute --i-own-this-workload`, then `evaluate --bundle`. Success is
+`verdict: PASS` plus the ledger summary showing `humanInterventions: 0` for scenarios 1 to 3. Record the interruption record
+(`workflowRuns[target].metadata.interruption`) and the `restart-continuation` event ids as the execution evidence.
+
