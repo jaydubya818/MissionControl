@@ -11,7 +11,11 @@ export function useNavGroupsWithCounts(
   groups: NavGroup[],
   projectId?: Id<"projects"> | null
 ): NavGroup[] {
-  const stats = useQuery(
+  // schematicOverview scans runs/activities/toolCalls/tasks/graph nodes (~2 MB read) and is mounted for
+  // the whole session. The counts are decorative, so gate it like tasks.listAll: paused while the tab is
+  // hidden or idle, last value kept on screen, resumed on the next input. Pages that render the overview
+  // themselves (FactorySchematicOverview, FactoryOpsView) keep their own live subscription.
+  const stats = useGatedQuery(
     api.analytics.schematicOverview,
     projectId ? { projectId } : "skip"
   );
