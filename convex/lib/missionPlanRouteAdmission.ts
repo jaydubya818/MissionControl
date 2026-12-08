@@ -2,11 +2,13 @@ import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { buildExecutionRoutingPreview } from "./executionRouting";
 import {
+  deterministicRouteCandidate,
   routeAdmissionFindings,
   routeCandidatesFromResult,
   type CompiledBlueprintContract,
 } from "./missionPlanAdmission";
 import type { MissionPlanValidationError } from "./missionPlan";
+import { deterministicFactoryVersionIssues } from "./factoryWorkflowContract";
 
 /**
  * Database-backed half of the pre-presentation gate: asks the real execution-routing eligibility rules
@@ -31,6 +33,7 @@ export async function evaluateMissionPlanRouteAdmission(
   const workflowCache = new Map<string, Doc<"workflows"> | null>();
   const previewCache = new Map<string, Awaited<ReturnType<typeof buildExecutionRoutingPreview>>>();
   const purposeCache = new Map<string, string | undefined>();
+  let deterministicVersions: Doc<"factoryDefinitionVersions">[] | undefined;
 
   for (const { blueprint, contract, classifiedRisk } of input.compiled) {
     const workflowId = blueprint.workflowId!;
@@ -82,10 +85,30 @@ export async function evaluateMissionPlanRouteAdmission(
       }
       if ((purposeCache.get(versionId) === "VERIFICATION") === wantsVerification) eligibleVersionIds.add(versionId);
     }
+    // Deterministic (isolated-container) versions are skipped by the inference routing preview and are bound
+    // exactly at dispatch, so they must be admitted here by the same plan-attributable facts, not dropped.
+    if (!deterministicVersions) {
+      const definitions = await ctx.db.query("factoryDefinitions")
+        .withIndex("by_repository", (q) => q.eq("repositoryId", mission.repositoryId!))
+        .collect();
+      const loaded = await Promise.all(definitions
+        .filter((definition) => definition.status === "ACTIVE" && definition.activeVersionId)
+        .map((definition) => ctx.db.get(definition.activeVersionId!)));
+      deterministicVersions = loaded.filter((version): version is Doc<"factoryDefinitionVersions"> =>
+        Boolean(version) && version!.executionBackend === "isolated-container");
+    }
+    const deterministicCandidates = deterministicVersions
+      .filter((version) => (version.purpose === "VERIFICATION") === wantsVerification)
+      .filter((version) => version.workflowId !== workflow._id || deterministicFactoryVersionIssues(version, workflow).length === 0)
+      .map((version) => deterministicRouteCandidate({
+        workflowMatches: version.workflowId === workflow._id,
+        classifiedRisk,
+        riskBoundary: version.riskBoundary,
+      }));
     const finding = routeAdmissionFindings({
       blueprint,
       classifiedRisk,
-      candidates: routeCandidatesFromResult(preview.result, eligibleVersionIds),
+      candidates: [...routeCandidatesFromResult(preview.result, eligibleVersionIds), ...deterministicCandidates],
     });
     if (finding.error) errors.push(finding.error);
     notes.push(...finding.notes);

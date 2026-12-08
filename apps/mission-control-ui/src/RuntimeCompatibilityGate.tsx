@@ -4,6 +4,7 @@ import { RefreshCw, ShieldCheck } from "lucide-react";
 import { api } from "../../../convex/_generated/api";
 import { RUNTIME_CONTRACT_VERSION } from "../../../convex/lib/runtimeContract";
 import { Button } from "@/components/ui/button";
+import { createRuntimeCheckLoop } from "@/lib/runtimeCheckLoop";
 import {
   evaluateRuntimeCompatibility,
   shouldBypassRuntimeCompatibility,
@@ -88,34 +89,44 @@ export function RuntimeCompatibilityGate({ children }: { children: ReactNode }) 
   useEffect(() => {
     if (bypassForE2E) return;
 
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let consecutiveFailures = 0;
+    let disposed = false;
 
     const check = async () => {
       try {
         const result = await convex.query(api.runtimeCompatibility.get, {});
-        if (cancelled) return;
+        if (disposed) return true;
         consecutiveFailures = 0;
         setServerVersion(result.contractVersion);
         setCheckError(undefined);
-        timer = setTimeout(check, 10_000);
+        return true;
       } catch (error) {
-        if (cancelled) return;
+        if (disposed) return false;
         consecutiveFailures += 1;
         if (consecutiveFailures >= 3) {
           setCheckError(
             error instanceof Error ? error.message : "Runtime compatibility check failed",
           );
         }
-        timer = setTimeout(check, consecutiveFailures >= 3 ? 5_000 : 1_000);
+        return false;
       }
     };
 
-    void check();
+    // 60 s while visible, paused while hidden, immediate on return (see lib/runtimeCheckLoop).
+    const loop = createRuntimeCheckLoop({
+      check,
+      isHidden: () => document.hidden,
+      onVisibilityChange: (listener) => {
+        document.addEventListener("visibilitychange", listener);
+        return () => document.removeEventListener("visibilitychange", listener);
+      },
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+    });
+    loop.start();
     return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
+      disposed = true;
+      loop.stop();
     };
   }, [bypassForE2E, convex]);
 
