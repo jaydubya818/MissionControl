@@ -100,9 +100,6 @@ export const ConvexMutations = {
     recordVerificationReceipt: "workOrders:recordVerificationReceipt",
     accept: "workOrders:accept",
     requestWorkOrderRevision: "workOrders:requestWorkOrderRevision",
-    approveWorkOrderRevision: "workOrders:approveWorkOrderRevision",
-    reopenWorkOrder: "workOrders:reopenWorkOrder",
-    supersedeWorkOrder: "workOrders:supersedeWorkOrder",
     expireGovernanceRecords: "workOrders:expireGovernanceRecords",
   },
   softwareFactoryControlPlane: {
