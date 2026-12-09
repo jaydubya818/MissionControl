@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
   canonicalServiceCommand,
   type ServiceCommandEnvelope,
@@ -44,6 +45,26 @@ export type ServiceCapability =
   | "incidents.detect"
   | "incidents.propose";
 
+/**
+ * The HMAC secret is a long-lived shared value with no expiry; only each envelope is short-lived (60 s). To let a
+ * restarted or remote worker keep authenticating after the operator rotates the secret, a mounted secret file
+ * (`MISSION_CONTROL_SERVICE_COMMAND_SECRET_FILE`) is re-read on every signing, so rotation needs no human restart.
+ * An empty or unreadable file falls back to the value captured at start (`MISSION_CONTROL_SERVICE_COMMAND_SECRET`);
+ * the path and content are never included in an error.
+ */
+export function resolveServiceCommandSecret(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const file = env.MISSION_CONTROL_SERVICE_COMMAND_SECRET_FILE?.trim();
+  if (file) {
+    try {
+      const fromFile = readFileSync(file, "utf8").trim();
+      if (fromFile) return fromFile;
+    } catch {
+      // fall through to the startup value
+    }
+  }
+  return env.MISSION_CONTROL_SERVICE_COMMAND_SECRET?.trim() || undefined;
+}
+
 export function createSignedServiceCommand(args: {
   capability: ServiceCapability;
   projectId: string;
@@ -52,7 +73,7 @@ export function createSignedServiceCommand(args: {
   now?: number;
   commandId?: string;
 }) {
-  const secret = process.env.MISSION_CONTROL_SERVICE_COMMAND_SECRET?.trim();
+  const secret = resolveServiceCommandSecret();
   if (!secret) throw new Error("MISSION_CONTROL_SERVICE_COMMAND_SECRET is required for service commands.");
   const serviceId = process.env.MISSION_CONTROL_SERVICE_ID?.trim() || "orchestration-server";
   const issuedAt = args.now ?? Date.now();

@@ -4,6 +4,9 @@ Workstream E, 2026-11-29. Base `75e5a9b` (contract 64). **Preparation only.**
 No VM, sandbox, container, credential or paid resource was allocated; no live
 canary ran. Phase 5 remains **NOT RUN**. Nothing here qualifies anything.
 
+Update 2026-12-07: the deployable unit (container, preflight, identity and secret model, local container test) is in
+`docs/operations/cloud-worker-deployment.md`; the Linux executor qualification below remains open.
+
 Labels: **[source]** read in code at the base commit; **[test]** reproduced by a
 test or command in this workstream; **[evidence]** an in-repo evidence record;
 **[lead]** not verified.

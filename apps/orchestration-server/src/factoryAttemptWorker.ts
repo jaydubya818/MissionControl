@@ -1,4 +1,4 @@
-import { IdlePollGate, idleMaxMs } from "./idlePollGate";
+import { IdlePollGate, idleMaxMs } from "./idlePollGate.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { DOCKER_BEDROCK_CANDIDATE_IDENTITY } from "./dockerBedrockIdentity.js";

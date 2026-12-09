@@ -27,7 +27,10 @@ Commit rules (AGENTS.md): operator's Git identity, no AI co-author trailers.
 | 2 Mac worker admission | PASS (qualification) | real Codex worker claims, heartbeats and executes Software and Verification Attempts (2026-12-01) |
 | 3 Canonical Mission intake | PASS | Mission 2 plan approved under the single-owner waiver; WO-001 admitted LOW/$4 |
 | 4 Build, verify, deliver | IN PROGRESS | candidates are produced by the real worker; independent verification runs and enforces; **no candidate has passed yet** (see session 3) |
-| 5–8 | NOT RUN | preparation only |
+| 5 Cloud worker | NOT RUN | deployable unit and local container test only (Session 6); no cloud host, no Linux executor qualification |
+| 6 MyEve/Sofie | NOT RUN | typed client and contract index (Session 6); no live MyEve or Sofie call |
+| 7 Cross-project | NOT RUN | read model and tenant-scoped query tested on an in-memory database (Session 6); no multi-project run |
+| 8 Governed improvement | NOT RUN | ledger and dry-run filing script (Session 6); nothing filed |
 
 ## Corrections to earlier record
 
@@ -402,3 +405,23 @@ Several worktrees (`ws-*`, `integrate-*`, `convex-io-262`, the main checkout) de
 | WO-001 acceptance | Yes (governance) | Open |
 | PR #1 merge / publication | Yes (governance) | Open |
 | GitHub App private key exposed in transcript twice | Yes (rotate in GitHub) | Open |
+
+## Session 6: Phases 5-8 increments (branch `claude/roadmap-5-8`)
+
+Builds on the merged ws-E (#253) and ws-GH (#256) work and the open ws-F (#255), #264 and #250 work; it duplicates none of it.
+Evidence is tests and a local container run only. No deployment, cloud resource, live worker, Convex write or secret was used.
+Contract 76 -> 77 for one added public query (`portfolio:summary`; additive, no schema change). Flag for the integration merge: other
+open PRs also bump the contract.
+
+| Phase | Delivered | Evidence | Not delivered |
+| --- | --- | --- | --- |
+| 5 | Cloud worker unit: `docs/operations/cloud-worker-deployment.md`, `infra/cloud-worker/*`, `cloudWorkerPreflight.ts`, Dockerfile fixes | `cloudWorkerPreflight.test.ts` (9); `infra/cloud-worker/local-container-test.sh` against a locally built image: fail-closed preflight (exit 78), ephemeral identity rejected, healthy, no published port, no secret in logs, restart after process exit with volume intact (RestartCount=1), SIGTERM exit 0 | Linux Codex executor (no pinned digest: preflight blocks it), any cloud host, claim/execute from a container, host-reboot persistence, spend decision |
+| 6 | `docs/qualification/myeve-sofie-integration-contract.md` (index of ws-F/#264/#250) and `packages/shared/src/sofieEnterpriseClient.ts` | `sofieEnterpriseClient.test.ts` (11): server-compatible HMAC envelopes, response identity/digest/freshness/zero-authority checks, signed Result verification, deterministic cancel correlation id, no execute/approve/accept method | MyEve wiring, live call, project discovery, event push, single-scheduler decision, second-admission defect (ws-F open items) |
+| 7 | `packages/shared/src/portfolioReadModel.ts`, `convex/portfolio.ts` (`portfolio:summary`) closing ws-GH L3 for this report | `portfolioReadModel.test.ts` (7), `convex/__tests__/portfolioSummary.test.ts` (3: per-Project budget isolation, inaccessible Projects omitted, cross-tenant and anonymous refused) | No multi-project run; the UI does not consume it; the optional per-Project cap convention (`policyDefaults.budgetDefaults.projectBudgetCapUsd`) is unadopted |
+| 8 | `docs/qualification/continuous-improvement-ledger.{md,json}`, `scripts/qualification/file-improvement-candidates.mjs` (dry run) | `file-improvement-candidates.test.mjs` (6) | Nothing filed; no `--apply` (a service-authorized ingest would be a new governed mutation: owner decision) |
+
+Defects found and fixed while building the container (also in the ledger): `idlePollGate` imported without `.js`, so the compiled
+server could not start; `apps/orchestration-server/Dockerfile` did not build (missing `vendor/` and workspace manifests) and its
+state directory was root-owned for the non-root user. Pre-existing and not touched: `tasks:coordinatorSnapshot` fails the Convex
+authorization ratchet on the integration line.
+
