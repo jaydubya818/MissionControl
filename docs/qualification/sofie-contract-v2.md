@@ -206,9 +206,51 @@ Response `response`:
 - `VERIFICATION_RECEIPT`: `record = { status, verdict, verdictReasons, candidateRevision, sourceRevision, sourceAttemptId, verificationAttemptId, verificationRunId, verificationPlanDigest, verificationContractDigest, checks, criterionCoverage, evidenceEnvelopeIds, linkedRunArtifactIds, validUntil, invalidatedAt, recordedAt }`; `content: null`; `status: 'AVAILABLE'` (the record is the evidence; verify with `recordDigest`).
 - `EVIDENCE_ENVELOPE`: `record = { checkId, category, result, summary, tool, producer, independence, acceptanceCriterionIds, sourceAttemptId, verificationAttemptId, sourceRevision, candidateRevision, artifactIds, artifactReferences, contentHash, provenance, recordedAt }`; cross-checked against the owning receipt (candidate and Attempt ids must match) or the request fails closed.
 
+## 4a. Permit path additions (cancel guard, permit discovery, scope cancel)
+
+These ride the existing permit actions (`sofieExecutionPermits:requestCancel` and `sofieExecutionPermits:readStatus`, signed command
+envelope, `payloadJson`). No new public function; capabilities are the existing `enterprise.requestPermitCancel` and
+`enterprise.readPermitStatus`. Every request is dispatched on `payloadJson.schema`; existing schemas and field names are unchanged.
+
+**State guard (existing `mc-permit-cancel-request/v1`).** A cancel that is not an idempotent replay of an already-recorded request is
+refused with `Error('PERMIT_CANCEL_REFUSED_TERMINAL_STATE')` when the permit's WorkOrder is `DONE`, `CANCELED` or `SUPERSEDED`, or its
+Mission is `AWAITING_ACCEPTANCE` or `DONE`. A replay of a request recorded earlier returns the recorded outcome unchanged. Verified or
+delivered work cannot be canceled through this path.
+
+**Permit discovery.** Request `mc-permit-list-read/v1`, keys exactly `{ schema, connectionId, scopeKind, scopeId }`,
+`scopeKind` in `MISSION | WORK_ORDER`. Response `mc-permit-list/v1`:
+
+```
+{ schema, scopeKind, scopeId, observedAt, executionAuthority: 'NONE',
+  mission?: { state }, workOrder?: { state },
+  permits: [{ permitId, permitSha256, missionId, workOrderId, workOrderRevisionId, planId, work, status,
+              workOrder: { state }, createdAt, expiresAt,
+              control: null | { sequence, operation, reason, requestedAt, authority, cleanup } }],
+  truncated: boolean }                      // at most 100 permits; this connection's and owner's permits only
+```
+
+A scope the connection does not own, or that does not exist, reads as `permits: []` (no existence oracle). Read only; it grants nothing.
+
+**Scope cancel.** Request `mc-scope-cancel-request/v1`, keys exactly `{ schema, connectionId, scopeKind, scopeId, correlationId, reason }`
+(`reason` in `OWNER_CANCELED_WORK | WORK_ABANDONED`; `correlationId` matches `^[A-Za-z0-9._:-]{1,160}$`), sent to
+`sofieExecutionPermits:requestCancel`. The scope must belong to the connection's owner and project and to a Mission submitted through
+this connection's own proposal, otherwise `MISSIONCONTROL_PERMIT_DENIED`. The same state guard applies. Effect: every live permit of this
+connection in scope is revoked (new admissions denied) and one cancel request is recorded per permit. Permits of an already-terminal
+WorkOrder are skipped, not revoked. Response `mc-scope-cancel/v1`:
+
+```
+{ schema, scopeKind, scopeId, correlationId, replay, cancelRequest: 'RECORDED', revokedPermitIds, alreadyRevokedPermitIds,
+  skippedPermits: [{ permitId, reason: 'WORK_ORDER_TERMINAL' }], admission: 'DENIED_NEW_PERMITS', ownerDecisionRequired: true,
+  mission: 'UNCHANGED', workOrder: 'UNCHANGED', accounting: 'UNCHANGED', executionAuthority: 'NONE' }
+```
+
+This is authority reduction only. It does not change Mission or WorkOrder state, settlement, accounting or acceptance; those remain
+MissionControl owner decisions. Idempotent on `(connectionId, correlationId)`; a replay with a different request digest is denied.
+
 ## 5. Errors (unchanged vocabulary)
 
-`ENTERPRISE_ACCESS_DENIED`, `ENTERPRISE_RESULT_BINDING`, `ENTERPRISE_PLAN_STALE`, `ENTERPRISE_REQUEST_INVALID`. No new codes.
+`ENTERPRISE_ACCESS_DENIED`, `ENTERPRISE_RESULT_BINDING`, `ENTERPRISE_PLAN_STALE`, `ENTERPRISE_REQUEST_INVALID` (enterprise.* operations; no new codes).
+Permit path: `MISSIONCONTROL_PERMIT_DENIED` (existing) and the new `PERMIT_CANCEL_REFUSED_TERMINAL_STATE` (section 4a).
 
 ## 6. Shared types
 
@@ -219,4 +261,4 @@ Response `response`:
 
 `RUNTIME_CONTRACT_VERSION` stays **76**: no public Convex function was added or had its args/returns validator changed
 (`sofieEnterprise:command` still takes `{ envelope, payloadJson }`; the new operation travels inside `payloadJson`), and no
-table or index was added. The guard result (`node scripts/check-runtime-contract.mjs`) is recorded in the PR.
+table or index was added. The permit-path additions (section 4a) are new `payloadJson.schema` variants of existing functions. The guard result (`node scripts/check-runtime-contract.mjs`) is recorded in the PR.
