@@ -32,15 +32,22 @@ function setup() {
     connection:{_id:'connection',installedEnrollment:f.enrollment,ownerId:'operator',projectId:'project',tenantId:'tenant',keyId:'key-1',expiresAt:f.now+600000},
     operator:{_id:'operator',authId:'clerk-subject',tenantId:'tenant',active:true},
     project:{_id:'project',tenantId:'tenant',metadata:{sofieMode:'INSTALLED_NONPRODUCTION',productionAuthority:false}},
-    mission:{_id:'mission',state:'IN_PROGRESS',currentPlanId:'plan'},
-    workorder:{_id:'workorder',state:'IN_PROGRESS',currentRevisionId:'revision'},
+    mission:{_id:'mission',state:'IN_PROGRESS',currentPlanId:'plan',tenantId:'tenant',projectId:'project',ownerOperatorId:'operator',metadata:{proposalId:'proposal'}},
+    proposal:{_id:'proposal',connectionId:'connection',ownerId:'operator',projectId:'project',tenantId:'tenant',missionId:'mission'},
+    workorder:{_id:'workorder',state:'IN_PROGRESS',currentRevisionId:'revision',missionId:'mission',tenantId:'tenant',projectId:'project'},
+    workorder2:{_id:'workorder2',state:'DONE',currentRevisionId:'revision-b',missionId:'mission',tenantId:'tenant',projectId:'project'},
+    foreignMission:{_id:'foreignMission',state:'IN_PROGRESS',tenantId:'tenant',projectId:'project',ownerOperatorId:'someone-else',metadata:{proposalId:'proposal'}},
+    unsubmittedMission:{_id:'unsubmittedMission',state:'IN_PROGRESS',tenantId:'tenant',projectId:'project',ownerOperatorId:'operator',metadata:{proposalId:'other-proposal'}},
+    otherProposal:{_id:'other-proposal',connectionId:'foreign-connection',ownerId:'operator',projectId:'project',tenantId:'tenant',missionId:'unsubmittedMission'},
+    foreignWorkOrder:{_id:'foreignWorkOrder',state:'IN_PROGRESS',missionId:'foreignMission',tenantId:'tenant',projectId:'project'},
     approval:{_id:'approval',status:'APPROVED'},
     permit:{_id:'permit',connectionId:'connection',ownerId:'operator',projectId:'project',tenantId:'tenant',missionId:'mission',workOrderId:'workorder',
       approvalId:'approval',document:f.document,permitSha256:permitDigest(f.document)},
     other:{_id:'other',connectionId:'foreign-connection',ownerId:'operator',projectId:'project',tenantId:'tenant',missionId:'mission',workOrderId:'workorder',
       approvalId:'approval',document:f.document,permitSha256:permitDigest(f.document)},
   };
-  const db=database(rows),ctx:any={db,auth:{getUserIdentity:async()=>null},scheduler:{runAfter:vi.fn()}};
+  const db=database(rows);db.tables.enterpriseExecutionPermits=['permit','other'].map(id=>rows[id]);
+  const ctx:any={db,auth:{getUserIdentity:async()=>null},scheduler:{runAfter:vi.fn()}};
   return {f,rows,db,ctx};
 }
 function signed(capability:string,payload:unknown,options:{commandId?:string;secret?:string;now:number}) {
@@ -159,4 +166,153 @@ it('public actions authenticate the exact capability before reaching MissionCont
   await expect(handler(requestCancelAction)({runMutation},statusArgs)).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
   await expect(handler(readStatusAction)({runMutation},cancelArgs)).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
   expect(runMutation).not.toHaveBeenCalled();
+});
+
+// ---- Server-side state guard (requestCancel cannot cancel verified or complete work) ----
+for(const [name,mutate] of Object.entries({
+  'a DONE WorkOrder':(s:any)=>{s.rows.workorder.state='DONE';},
+  'a CANCELED WorkOrder':(s:any)=>{s.rows.workorder.state='CANCELED';},
+  'a SUPERSEDED WorkOrder':(s:any)=>{s.rows.workorder.state='SUPERSEDED';},
+  'a Mission awaiting acceptance':(s:any)=>{s.rows.mission.state='AWAITING_ACCEPTANCE';},
+  'a DONE Mission':(s:any)=>{s.rows.mission.state='DONE';},
+}))it(`refuses to cancel ${name} and changes nothing`,async()=>{
+  const s=setup();mutate(s);
+  await expect(cancel(s)).rejects.toThrow('PERMIT_CANCEL_REFUSED_TERMINAL_STATE');
+  expect(s.db.insert).not.toHaveBeenCalled();expect(s.db.patch).not.toHaveBeenCalled();
+  expect(s.rows.permit.revokedAt).toBeUndefined();
+});
+it('still cancels non-terminal work in every other state',async()=>{
+  for(const [m,w] of [['READY','DRAFT'],['IN_PROGRESS','BLOCKED'],['AWAITING_VALIDATION','AWAITING_VERIFICATION'],['PLANNING','REOPENED']]){
+    const s=setup();s.rows.mission.state=m;s.rows.workorder.state=w;
+    expect(await cancel(s)).toMatchObject({replay:false,admission:'DENIED_NEW_PERMITS'});
+  }
+});
+it('keeps a recorded cancellation idempotent after the work later becomes terminal',async()=>{
+  const s=setup();
+  const first=await cancel(s,cancelPayload(),{commandId:'c1'});
+  s.rows.workorder.state='DONE';s.rows.mission.state='AWAITING_ACCEPTANCE';
+  expect(await cancel(s,cancelPayload(),{commandId:'c2'})).toMatchObject({replay:true,permitId:first.permitId,control:first.control});
+  expect(s.db.tables.enterprisePermitCancelRequests).toHaveLength(1);
+});
+it('denies a changed cancellation under an existing correlation id even once work is terminal',async()=>{
+  const s=setup();await cancel(s);s.rows.workorder.state='DONE';
+  await expect(cancel(s,cancelPayload({reason:'WORK_ABANDONED'}))).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
+});
+
+// ---- Permit discovery by Mission or WorkOrder (rides the existing readStatus capability; no new public function) ----
+const listPayload=(over:Record<string,unknown>={})=>({schema:'mc-permit-list-read/v1',connectionId:'connection',scopeKind:'MISSION',scopeId:'mission',...over});
+it('lists this connection\'s permits for a Mission, read-only, never another connection\'s',async()=>{
+  const s=setup();
+  const r=await status(s,listPayload());
+  expect(r).toMatchObject({schema:'mc-permit-list/v1',scopeKind:'MISSION',scopeId:'mission',truncated:false,observedAt:s.f.now,executionAuthority:'NONE',
+    mission:{state:'IN_PROGRESS'}});
+  expect(r.permits).toHaveLength(1);
+  expect(r.permits[0]).toMatchObject({permitId:'permit',permitSha256:s.rows.permit.permitSha256,missionId:'mission',workOrderId:'workorder',planId:'plan',
+    workOrderRevisionId:'revision',work:{id:'work'},status:'OWNER_APPROVED',control:null,workOrder:{state:'IN_PROGRESS'}});
+  expect(s.db.insert).not.toHaveBeenCalled();expect(s.db.patch).not.toHaveBeenCalled();
+});
+it('lists permits for one WorkOrder and reports revocation state',async()=>{
+  const s=setup();await cancel(s);
+  const r=await status(s,listPayload({scopeKind:'WORK_ORDER',scopeId:'workorder'}));
+  expect(r.permits.map((p:any)=>[p.permitId,p.status])).toEqual([['permit','REVOKED']]);
+  expect(r.permits[0].control).toMatchObject({operation:'revoke',reason:'MYEVE_OWNER_CANCELED_WORK'});
+  expect(r.workOrder).toMatchObject({state:'IN_PROGRESS'});
+});
+it('returns an empty list, not an error or a leak, for a scope this connection does not own',async()=>{
+  for(const p of [listPayload({scopeId:'foreignMission'}),listPayload({scopeId:'nope'}),listPayload({scopeKind:'WORK_ORDER',scopeId:'foreignWorkOrder'}),listPayload({scopeKind:'WORK_ORDER',scopeId:'nope'})]){
+    const s=setup();expect((await status(s,p)).permits).toEqual([]);
+  }
+});
+it('flags truncation instead of silently dropping permits',async()=>{
+  const s=setup();s.db.tables.enterpriseExecutionPermits=Array.from({length:101},(_,i)=>({...s.rows.permit,_id:`p${i}`}));
+  const r=await status(s,listPayload());expect(r.permits).toHaveLength(100);expect(r.truncated).toBe(true);
+});
+for(const [name,payload] of Object.entries({
+  'an unknown scope kind':listPayload({scopeKind:'PLAN'}),'an extra field':{...listPayload(),include:'all'},'a missing scope id':{schema:'mc-permit-list-read/v1',connectionId:'connection',scopeKind:'MISSION'},
+  'an overlong scope id':listPayload({scopeId:'x'.repeat(201)}),
+}))it(`denies permit discovery with ${name}`,async()=>{const s=setup();await expect(status(s,payload)).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');});
+it('denies permit discovery with a wrong secret or capability',async()=>{
+  const s=setup();
+  await expect(status(s,listPayload(),{secret:'x'.repeat(48)})).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
+  await expect(status(s,listPayload(),{capability:'enterprise.requestPermitCancel'})).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
+});
+
+// ---- Mission / WorkOrder scope cancel for the application (reduces authority; MissionControl keeps the decision) ----
+const scopePayload=(over:Record<string,unknown>={})=>({schema:'mc-scope-cancel-request/v1',connectionId:'connection',correlationId:'myeve-scope:1',reason:'OWNER_CANCELED_WORK',scopeKind:'MISSION',scopeId:'mission',...over});
+it('cancels a Mission scope: revokes only this connection\'s live permits and records an owner-visible request, leaving state to MissionControl',async()=>{
+  const s=setup();
+  const r=await cancel(s,scopePayload());
+  expect(r).toMatchObject({schema:'mc-scope-cancel/v1',scopeKind:'MISSION',scopeId:'mission',correlationId:'myeve-scope:1',replay:false,cancelRequest:'RECORDED',
+    revokedPermitIds:['permit'],skippedPermits:[],admission:'DENIED_NEW_PERMITS',mission:'UNCHANGED',workOrder:'UNCHANGED',accounting:'UNCHANGED',ownerDecisionRequired:true,executionAuthority:'NONE'});
+  expect(s.rows.permit.revokedAt).toBe(s.f.now);
+  expect(s.rows.other.revokedAt).toBeUndefined();
+  expect(s.rows.mission.state).toBe('IN_PROGRESS');expect(s.rows.workorder.state).toBe('IN_PROGRESS');
+  const events=s.db.tables.missionEvents.filter(e=>e.eventType==='INSTALLED_SCOPE_CANCEL_REQUESTED');
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({missionId:'mission',idempotencyKey:'sofie-scope-cancel:connection:myeve-scope:1',metadata:{scopeKind:'MISSION',reason:'OWNER_CANCELED_WORK',revokedPermitIds:['permit']}});
+  expect(s.db.tables.enterprisePermitCancelRequests).toHaveLength(1);
+});
+it('cancels a WorkOrder scope and touches no other WorkOrder\'s permit',async()=>{
+  const s=setup();s.rows.permit2={...s.rows.permit,_id:'permit2',workOrderId:'workorder2'};s.db.tables.enterpriseExecutionPermits.push(s.rows.permit2);
+  s.rows.workorder2.state='IN_PROGRESS';
+  const r=await cancel(s,scopePayload({scopeKind:'WORK_ORDER',scopeId:'workorder'}));
+  expect(r).toMatchObject({scopeKind:'WORK_ORDER',revokedPermitIds:['permit']});
+  expect(s.rows.permit2.revokedAt).toBeUndefined();
+  expect(s.db.tables.missionEvents.find(e=>e.eventType==='INSTALLED_SCOPE_CANCEL_REQUESTED')).toMatchObject({workOrderId:'workorder'});
+});
+it('a Mission-scope cancel skips permits on verified or terminal WorkOrders instead of canceling them',async()=>{
+  const s=setup();s.rows.permit2={...s.rows.permit,_id:'permit2',workOrderId:'workorder2'};s.db.tables.enterpriseExecutionPermits.push(s.rows.permit2);
+  const r=await cancel(s,scopePayload());
+  expect(r.revokedPermitIds).toEqual(['permit']);
+  expect(r.skippedPermits).toEqual([{permitId:'permit2',reason:'WORK_ORDER_TERMINAL'}]);
+  expect(s.rows.permit2.revokedAt).toBeUndefined();
+});
+it('is idempotent by correlation id, including a scope with no live permit and after the work becomes terminal',async()=>{
+  const s=setup();
+  const first=await cancel(s,scopePayload(),{commandId:'a'});
+  s.rows.mission.state='AWAITING_ACCEPTANCE';
+  const retry=await cancel(s,scopePayload(),{commandId:'b'});
+  expect(retry).toMatchObject({replay:true,revokedPermitIds:first.revokedPermitIds,cancelRequest:'RECORDED'});
+  expect(s.db.tables.missionEvents.filter(e=>e.eventType==='INSTALLED_SCOPE_CANCEL_REQUESTED')).toHaveLength(1);
+  expect(s.db.tables.enterprisePermitCancelRequests).toHaveLength(1);
+  const empty=setup();empty.db.tables.enterpriseExecutionPermits=[];
+  expect(await cancel(empty,scopePayload())).toMatchObject({replay:false,revokedPermitIds:[],cancelRequest:'RECORDED'});
+  expect(await cancel(empty,scopePayload())).toMatchObject({replay:true});
+  expect(empty.db.tables.missionEvents.filter(e=>e.eventType==='INSTALLED_SCOPE_CANCEL_REQUESTED')).toHaveLength(1);
+});
+it('denies reuse of a scope correlation id for a different scope or reason',async()=>{
+  const s=setup();await cancel(s,scopePayload());
+  await expect(cancel(s,scopePayload({reason:'WORK_ABANDONED'}))).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
+  await expect(cancel(s,scopePayload({scopeKind:'WORK_ORDER',scopeId:'workorder'}))).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
+});
+for(const [name,mutate,payload] of [
+  ['a Mission awaiting acceptance',(s:any)=>{s.rows.mission.state='AWAITING_ACCEPTANCE';},scopePayload()],
+  ['a DONE Mission',(s:any)=>{s.rows.mission.state='DONE';},scopePayload()],
+  ['a DONE WorkOrder',(s:any)=>{s.rows.workorder.state='DONE';},scopePayload({scopeKind:'WORK_ORDER',scopeId:'workorder'})],
+  ['a CANCELED WorkOrder',(s:any)=>{s.rows.workorder.state='CANCELED';},scopePayload({scopeKind:'WORK_ORDER',scopeId:'workorder'})],
+  ['a SUPERSEDED WorkOrder',(s:any)=>{s.rows.workorder.state='SUPERSEDED';},scopePayload({scopeKind:'WORK_ORDER',scopeId:'workorder'})],
+] as const)it(`refuses scope cancel of ${name} and changes nothing`,async()=>{
+  const s=setup();mutate(s);
+  await expect(cancel(s,payload)).rejects.toThrow('PERMIT_CANCEL_REFUSED_TERMINAL_STATE');
+  expect(s.db.insert).not.toHaveBeenCalled();expect(s.db.patch).not.toHaveBeenCalled();
+});
+for(const [name,payload] of Object.entries({
+  'a Mission owned by someone else':scopePayload({scopeId:'foreignMission'}),
+  'a Mission this connection never submitted':scopePayload({scopeId:'unsubmittedMission'}),
+  'a WorkOrder of a foreign Mission':scopePayload({scopeKind:'WORK_ORDER',scopeId:'foreignWorkOrder'}),
+  'an unknown scope':scopePayload({scopeId:'nope'}),
+  'an unknown scope kind':scopePayload({scopeKind:'PLAN'}),
+  'an extra field':{...scopePayload(),state:'CANCELED'},
+  'an unsafe correlation id':scopePayload({correlationId:'has space'}),
+  'an unknown reason':scopePayload({reason:'CANCEL_MISSION'}),
+}))it(`denies scope cancel for ${name} and changes nothing`,async()=>{
+  const s=setup();
+  await expect(cancel(s,payload)).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
+  expect(s.db.insert).not.toHaveBeenCalled();expect(s.db.patch).not.toHaveBeenCalled();
+});
+it('denies scope cancel under a wrong secret or capability',async()=>{
+  const s=setup();
+  await expect(cancel(s,scopePayload(),{secret:'x'.repeat(48)})).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
+  await expect(cancel(s,scopePayload(),{capability:'enterprise.readPermitStatus'})).rejects.toThrow('MISSIONCONTROL_PERMIT_DENIED');
+  expect(s.db.insert).not.toHaveBeenCalled();
 });
