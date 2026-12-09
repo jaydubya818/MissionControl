@@ -44,7 +44,7 @@ AWAITING_VERIFICATION REOPENED DONE CANCELED SUPERSEDED`).
 
 ### 2.2 `attempts` (new, G2) and `attemptsTruncated: boolean`
 
-Authoritative `workflowRuns` rows for the Mission (index `by_mission`; scoped by tenant, project and Mission; at most 200,
+Authoritative `workflowRuns` rows for the Mission (index `by_mission`; scoped by tenant, project and Mission; the newest 200, returned oldest-first,
 `attemptsTruncated` true when more exist). A scope mismatch fails the whole read with `ENTERPRISE_ACCESS_DENIED`. Nothing is
 inferred: absent source fields are `null`; there is no progress percentage.
 

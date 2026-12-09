@@ -2,7 +2,9 @@ import { configuredConnectionSecret } from './lib/installedSofieConnection';
 import { connectionLifetimeCap } from './lib/sofieConfirmation';
 import { projectEnterpriseResult, resultMissionScope } from './lib/sofieEnterpriseResult';
 import { v } from 'convex/values';
-import { sofieApplicationAction as action, sofieApplicationMutation as internalMutation, mutation } from './lib/missionScopedFunctions';
+import { sofieApplicationAction as action, sofieApplicationMutation as internalMutation, mutation, missionAuthorityDatabase } from './lib/missionScopedFunctions';
+import { projectAttempts, SOFIE_MAX_ATTEMPTS } from './lib/sofieAttemptProjection';
+import { projectDecisions } from './lib/sofieDecisions';
 import { readiness, currentConnection, authorizeSofieApplicationCommand } from './lib/sofieEnterpriseAuthority';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -150,14 +152,39 @@ export async function projectMission(ctx: MutationCtx, mission: Doc<'missions'>,
   const planDigest = plan ? enterpriseDigest(plan) : null;
   if (expectedPlanDigest !== null && expectedPlanDigest !== planDigest) throw Error('ENTERPRISE_PLAN_STALE');
   const rows = await ctx.db.query('workOrders').withIndex('by_mission', q => q.eq('missionId', mission._id)).take(101);
+  // Blueprint dependencies are read from the current Plan and resolved to WorkOrder ids; a dependency with no WorkOrder
+  // yet is reported as unresolved and never invented. Superseded or canceled rows do not satisfy a dependency.
+  const blueprints = new Map<string, string[]>((plan?.workOrderBlueprints ?? []).map(b => [b.id, b.dependsOnBlueprintIds ?? []]));
+  const idsByBlueprint = new Map<string, string[]>();
+  for (const wo of rows.slice(0, 100)) {
+    const key = wo.metadata?.missionBlueprintId;
+    if (typeof key === 'string' && !['SUPERSEDED', 'CANCELED'].includes(wo.state)) idsByBlueprint.set(key, [...(idsByBlueprint.get(key) ?? []), String(wo._id)]);
+  }
   const workOrders = await Promise.all(rows.slice(0, 100).map(async wo => {
     if (wo.projectId !== mission.projectId || wo.tenantId !== mission.tenantId) return denied();
     const verification = wo.verificationContract?.schemaVersion === 2 && wo.verificationContract.enforcementMode === 'ENFORCED'
       ? await getCurrentVerificationResult(ctx, wo) : null;
+    const blueprintId = typeof wo.metadata?.missionBlueprintId === 'string' ? wo.metadata.missionBlueprintId : null;
+    const deps = blueprintId ? blueprints.get(blueprintId) ?? [] : [];
     return { id: wo._id, title: wo.title, state: wo.state, revisionId: wo.currentRevisionId ?? null,
       planId: wo.missionPlanId ?? null, blockingIssue: wo.blockingIssue ?? null,
+      blueprintId,
+      dependsOnWorkOrderIds: [...new Set(deps.flatMap(d => idsByBlueprint.get(d) ?? []))].sort(),
+      dependsOnUnresolvedBlueprintIds: deps.filter(d => !idsByBlueprint.has(d)).sort(),
+      assignment: { assignedAgent: wo.assignedAgent ?? null, assignedSquad: wo.assignedSquad ?? null, ownerMemberId: wo.ownerMemberId ?? null },
       qualityGate: verification ? { eligible: verification.eligible, reasons: verification.reasons, identity: verification.exactIdentity ?? null } : { eligible: false, reasons: ['NOT_EVALUATED'] } };
   }));
+  // Attempts, receipts and artifact references are read from the authoritative tables by explicit Mission index and
+  // re-checked for tenant, project and Mission scope (a mismatch denies the whole read). The lineage-filtered database is
+  // not used here because it silently drops rows it cannot authorize, which would hide real Attempts.
+  const authority = missionAuthorityDatabase(ctx);
+  const [runRows, receiptRows, artifactRows] = await Promise.all([
+    authority.query('workflowRuns').withIndex('by_mission', q => q.eq('missionId', mission._id)).order('desc').take(SOFIE_MAX_ATTEMPTS + 1),
+    authority.query('verificationReceipts').withIndex('by_mission', q => q.eq('missionId', mission._id)).order('desc').take(501),
+    authority.query('runArtifacts').withIndex('by_mission', q => q.eq('missionId', mission._id)).order('desc').take(1001),
+  ]);
+  const newestRuns = runRows.slice(0, SOFIE_MAX_ATTEMPTS).reverse();
+  const attemptView = projectAttempts({ mission, runs: newestRuns, receipts: receiptRows.slice(0, 500), artifacts: artifactRows.slice(0, 1000) });
   const proofRows = await ctx.db.query('missionHandoffs').withIndex('by_mission', q => q.eq('missionId', mission._id)).take(101);
   if (proofRows.some(h => h.projectId !== mission.projectId || h.tenantId !== mission.tenantId)) return denied();
   const proof = proofRows.slice(0, 100).map(h => ({ handoffId: h._id, workOrderId: h.workOrderId, outcome: h.outcome }));
@@ -165,11 +192,13 @@ export async function projectMission(ctx: MutationCtx, mission: Doc<'missions'>,
     plan: plan ? { id: plan._id, revision: plan.revisionNumber, status: plan.status, digest: planDigest,
       milestones: plan.workOrderBlueprints.map(b => ({ id: b.id, title: b.title, dependsOn: b.dependsOnBlueprintIds })) } : null,
     plans: plans.slice(0,20).map(p => ({ id:p._id, revision:p.revisionNumber, status:p.status, digest:enterpriseDigest(p), isCurrent:mission.currentPlanId===p._id })),
-    workOrders, blockers: [mission.blockingReason, ...workOrders.map(w => w.blockingIssue)].filter(Boolean),
+    workOrders, attempts: attemptView.attempts, attemptsTruncated: runRows.length > SOFIE_MAX_ATTEMPTS,
+    decisions: projectDecisions({ mission, planId: plan?._id ?? null, planDigest, workOrders: rows.slice(0, 100), attempts: newestRuns, now: Date.now() }),
+    blockers: [mission.blockingReason, ...workOrders.map(w => w.blockingIssue)].filter(Boolean),
     needsYou: mission.requiredHumanAction ?? (mission.state === 'DRAFT'
       ? missionDraftNextAction(mission)
       : ['PLANNING','AWAITING_PLAN_APPROVAL'].includes(mission.state) ? 'Review and approve the canonical Plan before execution.' : null),
     resultProof: { status: 'NOT_AVAILABLE', reason: 'COMPLETED_RESULT_REQUIRES_SCOPED_READ', references: proof },
-    truncated: rows.length > 100 || proofRows.length > 100 || plans.length > 20, executionAuthority: 'NONE',
+    truncated: rows.length > 100 || proofRows.length > 100 || plans.length > 20 || receiptRows.length > 500 || artifactRows.length > 1000, executionAuthority: 'NONE',
     explanation: 'Factory success is evidence. Enterprise acceptance requires the current canonical Quality Contract and independent verification. This response grants no execution or spending authority.' };
 }
