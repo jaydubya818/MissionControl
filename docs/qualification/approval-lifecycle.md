@@ -52,8 +52,20 @@ against a pending revision (`decideApprovalDecision`, `metadata.revisionId`) is 
 
 - The new behavior applies to revisions applied after deployment; no historical record is modified.
 - `NO_ACTION` `revision.approvedBy` still holds the requester (unchanged field); the audit event now says `SYSTEM`/policy.
-- `apps/orchestration-server` `POST /workorder-revisions/:id/approve` forwards `approvedBy` with no operator session; it
-  only works when authorization is not enforced and records the supplied string. It is not part of the verified path.
+- `apps/orchestration-server` no longer exposes `POST /workorder-revisions/:id/approve`, `POST /workorders/:id/reopen`
+  or `POST /workorders/:id/supersede`. They forwarded a caller-supplied `approvedBy` (or `actorType`/`actorId`, which
+  could claim `HUMAN`) to the human-only mutations `approveWorkOrderRevision`, `reopenWorkOrder` and
+  `supersedeWorkOrder` from a service identity with no operator session, so the recorded approver was an unverified
+  string (the `approveWorkOrderRevision` route defaulted to `"orchestration-server"`). They had no consumers: the UI
+  calls Convex directly with the operator session. The routes are removed (requests get 404, or 401 without the bearer),
+  the three mutations are removed from `convexCalls.ts`, and `humanGovernanceRoutes.test.ts` asserts that none of these
+  paths reaches Convex. Approver identity now comes only from the verified session in `resolveRevisionApprover`.
+- No historical record is rewritten. Revision approvals, reopen decisions and events already recorded with a
+  caller-supplied or `orchestration-server` approver remain as written and must be read as unverified; nothing is
+  back-filled or relabelled.
+- Residual, not changed: `POST /approval-decisions/:id/decide` forwards no caller-supplied identity (the mutation
+  resolves the actor from the session), so it is a different class; when authorization is not enforced the mutation
+  records the generic `operator` actor for the service call.
 - UI (`WorkOrdersView.tsx` revision approve buttons, `WorkOrderApprovalsView.tsx` Decision Center) needs no change: the
   CHANGE_REVIEW row simply no longer appears after a revision approval; other pending types still do. The mutation
   return gained `alreadyApplied` on the idempotent path only.

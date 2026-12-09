@@ -1628,62 +1628,10 @@ app.post("/workorders/:workOrderId/revisions", async (c) => {
   }
 });
 
-app.post("/workorder-revisions/:workOrderRevisionId/approve", async (c) => {
-  try {
-    const workOrderRevisionId = c.req.param("workOrderRevisionId");
-    const body = await c.req.json().catch(() => ({}));
-    const result = await client.mutation(ConvexMutations.workOrders.approveWorkOrderRevision as any, {
-      workOrderRevisionId,
-      approvedBy: body.approvedBy ?? "orchestration-server",
-    });
-    return c.json({ success: true, result });
-  } catch (err: any) {
-    return c.json({ error: safeClientError(err) }, 400);
-  }
-});
-
-app.post("/workorders/:workOrderId/reopen", async (c) => {
-  try {
-    const workOrderId = c.req.param("workOrderId");
-    const body = await c.req.json().catch(() => ({}));
-    const result = await client.mutation(ConvexMutations.workOrders.reopenWorkOrder as any, {
-      workOrderId,
-      idempotencyKey: body.idempotencyKey ?? `orch-reopen:${workOrderId}:${Date.now()}`,
-      reason: body.reason,
-      sourceIssueOrDefect: body.sourceIssueOrDefect,
-      requestedBy: body.requestedBy ?? "orchestration-server",
-      approvedBy: body.approvedBy ?? body.requestedBy ?? "orchestration-server",
-      reopenScope: body.reopenScope ?? "full-workorder",
-      acceptanceCriteriaImpacted: body.acceptanceCriteriaImpacted,
-      invalidatedReceiptIds: body.invalidatedReceiptIds,
-      invalidatedApprovalIds: body.invalidatedApprovalIds,
-      newRequiredActions: body.newRequiredActions,
-      metadata: body.metadata,
-    });
-    return c.json({ success: true, result });
-  } catch (err: any) {
-    return c.json({ error: safeClientError(err) }, 400);
-  }
-});
-
-app.post("/workorders/:workOrderId/supersede", async (c) => {
-  try {
-    const workOrderId = c.req.param("workOrderId");
-    const body = await c.req.json().catch(() => ({}));
-    const result = await client.mutation(ConvexMutations.workOrders.supersedeWorkOrder as any, {
-      workOrderId,
-      replacementWorkOrderId: body.replacementWorkOrderId,
-      idempotencyKey: body.idempotencyKey ?? `orch-supersede:${workOrderId}:${body.replacementWorkOrderId}`,
-      reason: body.reason,
-      actorType: body.actorType ?? "SYSTEM",
-      actorId: body.actorId ?? "orchestration-server",
-      metadata: body.metadata,
-    });
-    return c.json({ success: true, result });
-  } catch (err: any) {
-    return c.json({ error: safeClientError(err) }, 400);
-  }
-});
+// Human-only governance mutations (approveWorkOrderRevision, reopenWorkOrder, supersedeWorkOrder) are deliberately
+// NOT exposed here. This server holds a service identity, not a verified human operator session, and a caller-supplied
+// approvedBy/actorId string must never establish approval authority. Operators use the authenticated UI, which calls
+// Convex directly so the approver is resolved from the verified session. See docs/qualification/approval-lifecycle.md.
 
 app.post("/workorders/:workOrderId/governance/expire", async (c) => {
   try {
