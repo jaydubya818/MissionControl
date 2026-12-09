@@ -5,6 +5,7 @@ import { v } from 'convex/values';
 import { sofieApplicationAction as action, sofieApplicationMutation as internalMutation, mutation, missionAuthorityDatabase } from './lib/missionScopedFunctions';
 import { projectAttempts, SOFIE_MAX_ATTEMPTS } from './lib/sofieAttemptProjection';
 import { projectDecisions } from './lib/sofieDecisions';
+import { retrieveEnterpriseArtifact } from './lib/sofieArtifactRetrieval';
 import { readiness, currentConnection, authorizeSofieApplicationCommand } from './lib/sofieEnterpriseAuthority';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -38,7 +39,7 @@ export const connect = mutation({
     const id = await ctx.db.insert('enterpriseAppConnections', { ...connectionArgs, ...(resultScope ? {resultScope} : {}), tenantId: project.tenantId!, ownerId: access.membership.operatorId,
       applicationId: SOFIE_APPLICATION, keyId, createdAt: Date.now() });
     await currentConnection(ctx, id);
-    return { connectionId: id, applicationId: SOFIE_APPLICATION, ...(resultScope ? {resultScope} : {}), capabilities: ['enterprise.propose', 'enterprise.submit', 'enterprise.read', 'enterprise.inspect', ...(resultScope ? ['enterprise.result'] : [])], executionAuthority: 'NONE' };
+    return { connectionId: id, applicationId: SOFIE_APPLICATION, ...(resultScope ? {resultScope} : {}), capabilities: ['enterprise.propose', 'enterprise.submit', 'enterprise.read', 'enterprise.inspect', ...(resultScope ? ['enterprise.result', 'enterprise.artifact'] : [])], executionAuthority: 'NONE' };
   },
 });
 
@@ -70,7 +71,7 @@ export const command = action({
   handler: async (ctx, args): Promise<any> => {
     await authorizeSofieApplicationCommand(args);
     const response = await ctx.runMutation(makeFunctionReference<'mutation'>('sofieEnterprise:apply'), args);
-    if (args.envelope.capability !== 'enterprise.result') return response;
+    if (args.envelope.capability !== 'enterprise.result' && args.envelope.capability !== 'enterprise.artifact') return response;
     const authentication = { commandId:args.envelope.commandId, requestDigest:args.envelope.payloadDigest, expiresAt:Math.min(args.envelope.expiresAt,response.response.freshUntil) };
     const key = await crypto.subtle.importKey('raw',new TextEncoder().encode(configuredConnectionSecret(response.connectionId) ?? process.env.MC_SOFIE_APPLICATION_SECRET!),{name:'HMAC',hash:'SHA-256'},false,['sign']);
     const bytes = new TextEncoder().encode(enterpriseDigest({...response,authentication}));
@@ -91,6 +92,8 @@ export const apply = internalMutation({
     let response: any;
     if (request.operation === 'enterprise.result') {
       response = await projectEnterpriseResult(ctx, connection, request.missionId as Id<'missions'>, request.expectedPlanDigest);
+    } else if (request.operation === 'enterprise.artifact') {
+      response = await retrieveEnterpriseArtifact(ctx, connection, request);
     } else if (request.operation === 'enterprise.inspect') {
       const proposal = request.proposalId
         ? await ctx.db.get(request.proposalId as Id<'enterpriseMissionProposals'>)

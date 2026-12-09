@@ -170,14 +170,14 @@ Request (strict keys):
 ```
 Authorization: the connection must be Result-scoped to `missionId` and the approved Plan digest must match (same checks as
 `enterprise.result`; stale digest -> `ENTERPRISE_PLAN_STALE`). The requested row must be tenant/project/Mission scoped and
-reachable from the Mission: a `RUN_ARTIFACT` via a `missionHandoffs.artifactIds`, a Mission receipt's `linkedRunArtifactIds`
-or an evidence envelope's `artifactIds`; an `EVIDENCE_ENVELOPE` via a Mission receipt's `evidenceEnvelopeIds`; a
+reachable from the Mission: a `RUN_ARTIFACT` via a `missionHandoffs.artifactIds` or a Mission receipt's `linkedRunArtifactIds`; an `EVIDENCE_ENVELOPE` via a Mission receipt's `evidenceEnvelopeIds`; a
 `VERIFICATION_RECEIPT` by Mission scope. Anything else: `ENTERPRISE_RESULT_BINDING`.
 
 Response `response`:
 ```
 { schema:'enterprise-artifact-retrieval/v1', missionId, plan: <result scope>, kind, id, workOrderId,
   status: 'AVAILABLE' | 'REFERENCE_ONLY',
+  reasons: string[],                  // e.g. ARTIFACT_BYTES_NOT_HELD_BY_CONTROL_PLANE, SENSITIVITY_RESTRICTED, EVIDENCE_NOT_CURRENT, EVIDENCE_INVALIDATED
   record: { ... },                    // kind-specific descriptor, below
   recordDigest: string,               // enterpriseDigest(record)
   content: null | { encoding:'base64', mediaType: string, bytes: number, sha256: string, base64: string },   // <= 256000 bytes

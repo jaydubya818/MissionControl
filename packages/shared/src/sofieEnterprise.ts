@@ -1,11 +1,14 @@
 import { canonicalJson, sha256Hex } from './canonicalDigest';
 
 export const SOFIE_APPLICATION = 'myeve-sofie-readiness-v1';
-export const SOFIE_CAPABILITIES = ['enterprise.propose', 'enterprise.submit', 'enterprise.read', 'enterprise.inspect', 'enterprise.result'] as const;
+export const SOFIE_CAPABILITIES = ['enterprise.propose', 'enterprise.submit', 'enterprise.read', 'enterprise.inspect', 'enterprise.result', 'enterprise.artifact'] as const;
 export interface EnterpriseProposal {
   title: string; objective: string; workstreams: string[]; milestones: string[]; stopCondition: string; budgetMicrousd: 0;
 }
+export const SOFIE_ARTIFACT_KINDS = ['RUN_ARTIFACT', 'VERIFICATION_RECEIPT', 'EVIDENCE_ENVELOPE'] as const;
+export type SofieArtifactKind = typeof SOFIE_ARTIFACT_KINDS[number];
 export type EnterpriseRequest =
+  | { operation: 'enterprise.artifact'; connectionId: string; missionId: string; expectedPlanDigest: string; kind: SofieArtifactKind; id: string }
   | { operation: 'enterprise.result'; connectionId: string; missionId: string; expectedPlanDigest: string }
   | { operation: 'enterprise.inspect'; connectionId: string; intentKey: string | null; proposalId: string | null }
   | { operation: 'enterprise.propose'; connectionId: string; intentKey: string; proposal: EnterpriseProposal }
@@ -42,6 +45,11 @@ export function validateEnterpriseRequest(value: unknown): EnterpriseRequest {
   if (operation === 'enterprise.result') {
     const r = object(value, ['operation','connectionId','missionId','expectedPlanDigest']);
     return { operation, connectionId:text(r.connectionId,200), missionId:text(r.missionId,200), expectedPlanDigest:hash(r.expectedPlanDigest) };
+  }
+  if (operation === 'enterprise.artifact') {
+    const r = object(value, ['operation','connectionId','missionId','expectedPlanDigest','kind','id']);
+    if (!(SOFIE_ARTIFACT_KINDS as readonly unknown[]).includes(r.kind)) throw Error('ENTERPRISE_REQUEST_INVALID');
+    return { operation, connectionId:text(r.connectionId,200), missionId:text(r.missionId,200), expectedPlanDigest:hash(r.expectedPlanDigest), kind:r.kind as SofieArtifactKind, id:text(r.id,200) };
   }
   if (operation === 'enterprise.inspect') {
     const r = object(value, ['operation','connectionId','intentKey','proposalId']);

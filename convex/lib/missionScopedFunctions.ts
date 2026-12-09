@@ -55,7 +55,7 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
   const invalidate = (id: string) => { applicationBindings = undefined; legacyAllowed.invalidate(); rowCache.clear(); decisions.clear(); resourceDecisions.clear(); completedReads.clear(); authorizationEpoch++; };
   function applicationFactoryBindings() {
     return applicationBindings ??= (async () => {
-      if (!application?.missionId || !["enterprise.read", "enterprise.result"].includes(application.request.operation)) return [];
+      if (!application?.missionId || !["enterprise.read", "enterprise.result", "enterprise.artifact"].includes(application.request.operation)) return [];
       const runs = await raw.query("workflowRuns").withIndex("by_mission", q => q.eq("missionId", application.missionId as any)).take(1001);
       if (runs.length > 1000) return [];
       const result: {versionId: string; policyId: string}[] = [];
@@ -217,7 +217,7 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
     }
     if (application && table === "policyEnvelopes") {
       if (capability !== "READ"
-        || !["enterprise.read", "enterprise.result"].includes(application.request.operation)
+        || !["enterprise.read", "enterprise.result", "enterprise.artifact"].includes(application.request.operation)
         || row.projectId !== application.connection.projectId || row.tenantId !== application.connection.tenantId) return false;
       // The fixed status/Result projection loads verifier configuration directly.
       // Only exact run-and-version bindings in its authenticated Mission qualify.
