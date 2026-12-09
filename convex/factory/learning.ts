@@ -438,7 +438,7 @@ async function collectSourceSignals(
         metadata: runHarness ? { harness: runHarness, acceptanceAuthority: false } : undefined,
       });
     }
-    if (["RETRYABLE", "RECOVERABLE", "LOST"].includes(run.runtimeDisposition ?? "")) {
+    if (["RETRYABLE", "RECOVERABLE", "LOST", "INTERRUPTED"].includes(run.runtimeDisposition ?? "")) {
       await add({
         signalType: "RECOVERY_REQUIRED",
         sourceType: "WORKFLOW_RUN",

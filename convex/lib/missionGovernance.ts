@@ -34,12 +34,16 @@ export function canTransitionMission(from: MissionState, to: MissionState) {
   return TRANSITIONS[from].includes(to);
 }
 
+/**
+ * `correctiveIterations` counts corrective iterations already REQUESTED (requestCorrectiveWork increments it and
+ * refuses to go past the cap). The Nth allowed iteration is therefore dispatchable while the count equals N, so the
+ * bound is inclusive. A strict `<` made the last allowed iteration permanently undispatchable (the off-by-one found
+ * in the 19c1a95 qualification Mission).
+ */
 export function missionIterationAuthorized(correctiveIterations: number, maxCorrectiveIterations: number) {
   return Number.isInteger(correctiveIterations) && Number.isInteger(maxCorrectiveIterations)
     && correctiveIterations >= 0 && maxCorrectiveIterations >= 0
-    && (maxCorrectiveIterations === 0
-      ? correctiveIterations === 0
-      : correctiveIterations < maxCorrectiveIterations);
+    && correctiveIterations <= maxCorrectiveIterations;
 }
 
 export function validateMissionWorkOrderDispatch(args: {

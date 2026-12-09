@@ -9,8 +9,8 @@ import {
 } from "../lib/missionGovernance";
 
 describe("mission governance", () => {
-  it.each([[0, 0, true], [1, 0, false], [0, 1, true], [1, 1, false], [1, 2, true], [2, 2, false], [-1, 0, false], [0, -1, false]] as const)(
-    "dispatches only an authorized iteration (%s corrections, limit %s)", (iterations, limit, allowed) => {
+  it.each([[0, 0, true], [1, 0, false], [0, 1, true], [1, 1, true], [2, 1, false], [1, 2, true], [2, 2, true], [3, 2, false], [-1, 0, false], [0, -1, false]] as const)(
+    "dispatches only an authorized iteration, including the last allowed one (%s requested, limit %s)", (iterations, limit, allowed) => {
       expect(validateMissionWorkOrderDispatch({
         missionState: "IN_PROGRESS", planApproved: true, executionPolicy: "SERIAL_MUTATIONS",
         workOrderReleased: true, isMutating: true, hasActiveMutatingWorkOrder: false,

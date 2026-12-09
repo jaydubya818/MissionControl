@@ -196,6 +196,50 @@ describe("Mission Planning Agent contracts", () => {
       .toThrow(/Plan assertions/);
   });
 
+  function withValidator(overrides: Record<string, unknown> = {}) {
+    const plan = JSON.parse(candidateOutput());
+    plan.workOrderBlueprints.push({
+      ...plan.workOrderBlueprints[0],
+      id: "verify-planning",
+      title: "Independently verify planning",
+      role: "VALIDATOR",
+      isMutating: false,
+      sequence: 2,
+      branchStrategy: null,
+      requiredApprovals: [],
+      estimatedCostUsd: 1,
+      implementationPolicy: null,
+      dependsOnBlueprintIds: ["implement-planning"],
+      ...overrides,
+    });
+    return JSON.stringify(plan);
+  }
+
+  it("accepts a validator that depends on a verified mutating WorkOrder and carries a cost estimate", () => {
+    expect(() => validateCandidateOutput({ output: withValidator(), inputSnapshot: inputSnapshot() })).not.toThrow();
+  });
+
+  it("rejects a validator that has no approved verifier source or cost estimate before the plan can advance", () => {
+    const noSource = JSON.parse(withValidator());
+    noSource.workOrderBlueprints[0].implementationPolicy.independentVerification = null;
+    expect(() => validateCandidateOutput({ output: JSON.stringify(noSource), inputSnapshot: inputSnapshot() }))
+      .toThrow(/validator-verifier-source-missing:verify-planning|mutation-policy-invalid/);
+    expect(() => validateCandidateOutput({ output: withValidator({ estimatedCostUsd: null }), inputSnapshot: inputSnapshot() }))
+      .toThrow(/validator-cost-missing:verify-planning/);
+  });
+
+  it("rejects a worker with no cost estimate or an estimate above its approved cap before the owner sees the plan", () => {
+    const noEstimate = JSON.parse(candidateOutput());
+    noEstimate.workOrderBlueprints[0].estimatedCostUsd = null;
+    expect(() => validateCandidateOutput({ output: JSON.stringify(noEstimate), inputSnapshot: inputSnapshot() }))
+      .toThrow(/worker-cost-missing:implement-planning/);
+    const overCap = JSON.parse(candidateOutput());
+    overCap.workOrderBlueprints[0].estimatedCostUsd = 3;
+    overCap.workOrderBlueprints[0].implementationPolicy.maxCostUsd = 2;
+    expect(() => validateCandidateOutput({ output: JSON.stringify(overCap), inputSnapshot: inputSnapshot() }))
+      .toThrow(/cost-exceeds-cap:implement-planning/);
+  });
+
   it("digests the JSON-safe candidate that crosses the worker boundary", () => {
     const output = JSON.parse(candidateOutput());
     output.estimatedCostUsd = null;

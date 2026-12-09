@@ -227,6 +227,94 @@ async function connectionPermit(ctx:MutationCtx,live:{connection:{_id:Id<'enterp
  return row;
 }
 const CANCEL_REASONS=['OWNER_CANCELED_WORK','WORK_ABANDONED'] as const;
+// Server-side state guard: verified, delivered, canceled or superseded work cannot be canceled by the application.
+const CANCEL_TERMINAL_WORK_ORDER=['DONE','CANCELED','SUPERSEDED'], CANCEL_TERMINAL_MISSION=['AWAITING_ACCEPTANCE','DONE'];
+const refuseTerminal=():never=>{throw Error('PERMIT_CANCEL_REFUSED_TERMINAL_STATE');};
+function assertCancelableState(mission:any,workOrder:any){
+ if(mission&&CANCEL_TERMINAL_MISSION.includes(mission.state))return refuseTerminal();
+ if(workOrder&&CANCEL_TERMINAL_WORK_ORDER.includes(workOrder.state))return refuseTerminal();
+}
+/** Application-supplied ids are untrusted: a malformed or foreign id reads as absent, never as an error that reveals existence. */
+async function safeGet(ctx:MutationCtx,id:unknown):Promise<any>{
+ if(typeof id!=='string'||!id.length||id.length>200)return null;
+ try{return await ctx.db.get(id as Id<'missions'>);}catch{return null;}
+}
+/**
+ * Mission or WorkOrder scope for an application: the Mission must belong to the connection's owner and project, and must have been
+ * submitted through this connection's own proposal. Anything else is indistinguishable from absent.
+ */
+async function ownedScope(ctx:MutationCtx,live:{connection:{_id:Id<'enterpriseAppConnections'>;tenantId:Id<'tenants'>};owner:{_id:Id<'operators'>};project:{_id:Id<'projects'>}},scopeKind:string,scopeId:string,requireProposal:boolean) {
+ const target=await safeGet(ctx,scopeId);
+ const workOrder=scopeKind==='WORK_ORDER'?target:null;
+ const mission=scopeKind==='WORK_ORDER'?await safeGet(ctx,workOrder?.missionId):target;
+ if(!mission||(scopeKind==='WORK_ORDER'&&(!workOrder||workOrder.missionId!==mission._id||workOrder.projectId!==mission.projectId||workOrder.tenantId!==mission.tenantId))
+   ||mission.ownerOperatorId!==live.owner._id||mission.projectId!==live.project._id||mission.tenantId!==live.connection.tenantId)return null;
+ if(requireProposal){
+  const proposal=await safeGet(ctx,mission.metadata?.proposalId);
+  if(!proposal||proposal.connectionId!==live.connection._id||proposal.ownerId!==live.owner._id||proposal.missionId!==mission._id)return null;
+ }
+ return {mission,workOrder};
+}
+const SCOPE_KINDS=['MISSION','WORK_ORDER'];
+const validScope=(input:any)=>SCOPE_KINDS.includes(input.scopeKind)&&typeof input.scopeId==='string'&&input.scopeId.length>0&&input.scopeId.length<=200;
+/** Application cancel of a whole Mission or WorkOrder scope: revokes this connection's live permits there, records an owner-visible request; MissionControl keeps the Mission/WorkOrder decision. */
+async function scopeCancel(ctx:MutationCtx,args:any,input:any) {
+ if(Object.keys(input).sort().join(',')!=='connectionId,correlationId,reason,schema,scopeId,scopeKind'||!validScope(input)
+   ||typeof input.correlationId!=='string'||!/^[A-Za-z0-9._:-]{1,160}$/.test(input.correlationId)||!CANCEL_REASONS.includes(input.reason))return permitDenied();
+ const live=await authenticatePermitCommand(ctx,args.envelope,args.payloadJson,input.connectionId,'enterprise.requestPermitCancel',true);
+ const scope=await ownedScope(ctx,live,input.scopeKind,input.scopeId,true);if(!scope)return permitDenied();
+ const {mission,workOrder}=scope,key=`sofie-scope-cancel:${live.connection._id}:${input.correlationId}`;
+ const requestDigest=enterpriseDigest({scopeKind:input.scopeKind,scopeId:input.scopeId,correlationId:input.correlationId,reason:input.reason});
+ const prior=await ctx.db.query('missionEvents').withIndex('by_idempotency',q=>q.eq('idempotencyKey',key)).first();
+ if(prior) {
+  if(prior.metadata?.requestDigest!==requestDigest||prior.missionId!==mission._id||!prior.metadata?.result)return permitDenied();
+  return {...prior.metadata.result,replay:true};
+ }
+ assertCancelableState(mission,workOrder);
+ const rows=await ctx.db.query('enterpriseExecutionPermits').withIndex('by_mission',q=>q.eq('missionId',mission._id)).take(101);
+ if(rows.length>100)throw Error('PERMIT_REVOCATION_RECONCILIATION_REQUIRED');
+ const now=Date.now(),revoked:string[]=[],already:string[]=[],skipped:{permitId:string;reason:string}[]=[];
+ for(const row of rows.filter(r=>r.connectionId===live.connection._id&&r.ownerId===live.owner._id&&(!workOrder||r.workOrderId===workOrder._id))) {
+  const wo=workOrder&&row.workOrderId===workOrder._id?workOrder:await safeGet(ctx,row.workOrderId);
+  if(!wo||wo.missionId!==mission._id)return permitDenied();
+  if(CANCEL_TERMINAL_WORK_ORDER.includes(wo.state)){skipped.push({permitId:row._id,reason:'WORK_ORDER_TERMINAL'});continue;}
+  if(row.control?.operation==='revoke'){already.push(row._id);continue;}
+  await revokePermit(ctx,row,`MYEVE_${input.reason}`);
+  await ctx.db.insert('enterprisePermitCancelRequests',{connectionId:live.connection._id,permitId:row._id,correlationId:`${input.correlationId}:${row._id}`,
+   requestDigest:enterpriseDigest({permitId:row._id,correlationId:input.correlationId,reason:input.reason}),reason:input.reason,commandId:args.envelope.commandId,createdAt:now});
+  revoked.push(row._id);
+ }
+ const result={schema:'mc-scope-cancel/v1',scopeKind:input.scopeKind,scopeId:input.scopeId,correlationId:input.correlationId,replay:false,cancelRequest:'RECORDED',
+  revokedPermitIds:revoked.sort(),alreadyRevokedPermitIds:already.sort(),skippedPermits:skipped,admission:'DENIED_NEW_PERMITS',ownerDecisionRequired:true,
+  mission:'UNCHANGED',workOrder:'UNCHANGED',accounting:'UNCHANGED',executionAuthority:'NONE'};
+ await ctx.db.insert('missionEvents',{missionId:mission._id,projectId:mission.projectId,tenantId:mission.tenantId,...(workOrder?{workOrderId:workOrder._id}:{}),
+  eventType:'INSTALLED_SCOPE_CANCEL_REQUESTED',actorType:'SYSTEM',actorId:live.owner._id,timestamp:now,idempotencyKey:key,
+  summary:'Installed MyEve application requested cancellation of this scope; new admissions denied. Mission and WorkOrder state, settlement and acceptance remain MissionControl owner decisions',
+  metadata:{scopeKind:input.scopeKind,scopeId:input.scopeId,correlationId:input.correlationId,reason:input.reason,requestDigest,commandId:args.envelope.commandId,
+   source:SOFIE_APPLICATION,revokedPermitIds:result.revokedPermitIds,result}});
+ return result;
+}
+/** Read-only discovery of this connection's permits for one Mission or WorkOrder. An unowned or unknown scope reads as empty. */
+async function listPermits(ctx:MutationCtx,args:any,input:any) {
+ if(Object.keys(input).sort().join(',')!=='connectionId,schema,scopeId,scopeKind'||!validScope(input))return permitDenied();
+ const live=await authenticatePermitCommand(ctx,args.envelope,args.payloadJson,input.connectionId,'enterprise.readPermitStatus',true);
+ const base={schema:'mc-permit-list/v1',scopeKind:input.scopeKind,scopeId:input.scopeId,observedAt:Date.now(),executionAuthority:'NONE'};
+ const scope=await ownedScope(ctx,live,input.scopeKind,input.scopeId,false);
+ if(!scope)return {...base,permits:[],truncated:false};
+ const {mission,workOrder}=scope;
+ const rows=await ctx.db.query('enterpriseExecutionPermits').withIndex('by_mission',q=>q.eq('missionId',mission._id)).take(501);
+ const mine=rows.filter(r=>r.connectionId===live.connection._id&&r.ownerId===live.owner._id&&(!workOrder||r.workOrderId===workOrder._id));
+ const states=new Map<string,string|null>();
+ const permits=await Promise.all(mine.slice(0,100).map(async row=>{
+  const document=parseExecutionPermit(row.document);
+  if(!states.has(row.workOrderId))states.set(row.workOrderId,(await safeGet(ctx,row.workOrderId))?.state??null);
+  return {permitId:row._id,permitSha256:row.permitSha256,missionId:row.missionId,workOrderId:row.workOrderId,workOrderRevisionId:document.workOrderRevisionId,planId:document.planId,
+   work:document.work,status:permitStatus(row),workOrder:{state:states.get(row.workOrderId)},createdAt:row.createdAt,expiresAt:document.expiresAt,
+   control:row.control?{sequence:row.control.sequence,operation:row.control.operation,reason:row.control.reason,requestedAt:row.control.requestedAt,
+    authority:row.control.acknowledgment?.authority??'PENDING_BACKEND',cleanup:row.control.acknowledgment?.cleanup??'PENDING_BACKEND'}:null};
+ }));
+ return {...base,mission:{state:mission.state},...(workOrder?{workOrder:{state:workOrder.state}}:{}),permits,truncated:mine.length>100||rows.length>500};
+}
 /**
  * MyEve -> MissionControl cancellation. The installed application can only reduce authority on its own permit: MissionControl's
  * existing permit revocation (the owner-revoke and Plan-supersession path) denies new admissions and issues the signed fence that
@@ -235,6 +323,7 @@ const CANCEL_REASONS=['OWNER_CANCELED_WORK','WORK_ABANDONED'] as const;
  */
 export const requestCancel=internalMutation({args:{envelope:commandEnvelope,payloadJson:v.string()},handler:async(ctx,args)=>{
  let input:any;try{input=JSON.parse(args.payloadJson);}catch{return permitDenied();}
+ if(input?.schema==='mc-scope-cancel-request/v1')return scopeCancel(ctx,args,input);
  if(!input||Object.keys(input).sort().join(',')!=='connectionId,correlationId,permitId,reason,schema'||input.schema!=='mc-permit-cancel-request/v1'
    ||typeof input.correlationId!=='string'||!/^[A-Za-z0-9._:-]{1,160}$/.test(input.correlationId)||!CANCEL_REASONS.includes(input.reason))return permitDenied();
  const live=await authenticatePermitCommand(ctx,args.envelope,args.payloadJson,input.connectionId,'enterprise.requestPermitCancel',true);
@@ -243,7 +332,10 @@ export const requestCancel=internalMutation({args:{envelope:commandEnvelope,payl
  const prior=await ctx.db.query('enterprisePermitCancelRequests').withIndex('by_connection_correlation',q=>q.eq('connectionId',live.connection._id).eq('correlationId',input.correlationId)).unique();
  if(prior&&prior.requestDigest!==requestDigest)return permitDenied();
  if(!prior){
-  const now=Date.now();
+  const now=Date.now(),[mission,workOrder]=await Promise.all([safeGet(ctx,row.missionId),safeGet(ctx,row.workOrderId)]);
+  if(!mission||!workOrder||workOrder.missionId!==mission._id||mission.projectId!==row.projectId||mission.tenantId!==row.tenantId)return permitDenied();
+  // A replay of an already-recorded cancellation never reaches here; a new cancellation cannot touch verified or complete work.
+  assertCancelableState(mission,workOrder);
   await ctx.db.insert('enterprisePermitCancelRequests',{connectionId:live.connection._id,permitId:row._id,correlationId:input.correlationId,requestDigest,
     reason:input.reason,commandId:args.envelope.commandId,createdAt:now});
   await revokePermit(ctx,row,`MYEVE_${input.reason}`);
@@ -265,6 +357,7 @@ export const requestCancel=internalMutation({args:{envelope:commandEnvelope,payl
  */
 export const readStatus=internalMutation({args:{envelope:commandEnvelope,payloadJson:v.string()},handler:async(ctx,args)=>{
  let input:any;try{input=JSON.parse(args.payloadJson);}catch{return permitDenied();}
+ if(input?.schema==='mc-permit-list-read/v1')return listPermits(ctx,args,input);
  if(!input||Object.keys(input).sort().join(',')!=='connectionId,permitId,schema'||input.schema!=='mc-permit-status-read/v1')return permitDenied();
  const live=await authenticatePermitCommand(ctx,args.envelope,args.payloadJson,input.connectionId,'enterprise.readPermitStatus',true);
  const row=await connectionPermit(ctx,live,input.permitId),document=parseExecutionPermit(row.document);

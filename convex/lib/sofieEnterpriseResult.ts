@@ -8,6 +8,9 @@ import { getCurrentVerificationRoutingOutcome } from './currentVerification';
 import { missionReceiptMatchesExecution } from './missionExecution';
 import { evaluateMissionAcceptance } from './missionGovernance';
 import { scopeAttemptExposures } from './enterpriseAttemptAccounting';
+import { missionAuthorityDatabase } from './missionScopedFunctions';
+import { evaluateAccountedSettlement, type AccountedSettlement } from './sofieAccountedSettlement';
+import { publicationState } from './sofieAttemptProjection';
 
 const denied = (): never => { throw Error('ENTERPRISE_RESULT_BINDING'); };
 export async function resultMissionScope(ctx: MutationCtx, connection: Pick<Doc<'enterpriseAppConnections'>, 'ownerId'|'projectId'|'tenantId'>, missionId: Id<'missions'>) {
@@ -48,6 +51,8 @@ export async function projectEnterpriseResult(ctx: MutationCtx, connection: Doc<
   if (!['AWAITING_ACCEPTANCE','DONE'].includes(mission.state)) reasons.push('MISSION_NOT_COMPLETE');
   let freshUntil = Math.min(now+60000, connection.expiresAt);
   const results: any[] = [];
+  let accountedSeen = false;
+  let project: Doc<'projects'> | null | undefined;
   // Independent read-only gates share this authorized transaction and captured
   // time. Await all before emitting any proof; preserve WorkOrder order below.
   const gates = await Promise.all(workOrders.map(wo => {
@@ -71,9 +76,24 @@ export async function projectEnterpriseResult(ctx: MutationCtx, connection: Doc<
       || source.status !== 'COMPLETED' || verifier.status !== 'COMPLETED'
       || !handoff || handoff.workflowRunId !== source._id || handoff.outcome !== 'COMPLETE') return denied();
     const reservation = (source.executionCostAuthorization as any)?.enterprise;
-    if (!reservation || reservation.ownerId !== connection.ownerId || !source.enterpriseSettlement
+    let accounted: AccountedSettlement | null = null;
+    if (!reservation) {
+      // No enterprise reservation: only the governed-inference settlement basis can establish accounting. An
+      // enterprise-accounting project keeps its paid-authority fence and still reports SETTLEMENT_REQUIRED.
+      accountedSeen = true;
+      project ??= await ctx.db.get(connection.projectId);
+      if (!project || project.tenantId !== connection.tenantId) return denied();
+      if (project.enterpriseAccountingMode) { reasons.push('SETTLEMENT_REQUIRED'); continue; }
+      if (!source.executionClaimedBy && !source.lease?.workerId && !source.checkpointLease?.workerId) { reasons.push('WORKER_ATTRIBUTION_REQUIRED: '+wo._id); continue; }
+      if ((source.factoryContinuation && source.factoryContinuation.candidateRevision !== gate.candidateRevision) || receipt.candidateRevision !== gate.candidateRevision) {
+        reasons.push('PUBLICATION_CANDIDATE_MISMATCH: '+wo._id); continue;
+      }
+      const outcome = await evaluateAccountedSettlement({ db: missionAuthorityDatabase(ctx), source, verifier, tenantId: connection.tenantId as string, projectId: connection.projectId as string, now });
+      if ('code' in outcome) { reasons.push('ACCOUNTING_SETTLEMENT_REQUIRED: '+wo._id+': '+outcome.code); continue; }
+      accounted = outcome.accounting;
+    } else if (reservation.ownerId !== connection.ownerId || !source.enterpriseSettlement
       || scopeAttemptExposures([source,verifier]).some(v=>v!==0)) { reasons.push('SETTLEMENT_REQUIRED'); continue; }
-    if (source.enterpriseSettlement.basis !== 'DETERMINISTIC_ENGINEERING_ZERO_CHARGE'
+    else if (source.enterpriseSettlement.basis !== 'DETERMINISTIC_ENGINEERING_ZERO_CHARGE'
       || (reservation.provider === 'local-docker' && source.enterpriseSettlement.proofDigest !== verifier.enterpriseAccountingParent?.resultDigest)) {
       reasons.push('EXECUTED_SETTLEMENT_PROOF_MISMATCH'); continue;
     }
@@ -85,16 +105,16 @@ export async function projectEnterpriseResult(ctx: MutationCtx, connection: Doc<
     for (const e of evidence) {
       const custodyExpiry = e?.metadata?.nativeCandidateObservation?.expiresAt ?? e?.metadata?.custodyObservation?.expiresAt;
       if (typeof custodyExpiry === 'number') freshUntil = Math.min(freshUntil,custodyExpiry);
-      if (reservation.provider === 'local-docker' && e?.metadata?.resultDigest !== source.enterpriseSettlement.proofDigest) return denied();
+      if (reservation?.provider === 'local-docker' && e?.metadata?.resultDigest !== source.enterpriseSettlement?.proofDigest) return denied();
     }
     if (receipt.validUntil) freshUntil = Math.min(freshUntil,receipt.validUntil);
     let producerInvocationId = source.executorInvocationId ?? null;
-    if (reservation.provider === 'local-docker') {
+    if (reservation?.provider === 'local-docker') {
       const retained = artifacts.find(a=>a?.metadata?.authenticatedResponse);
       const bundle = retained?.metadata?.authenticatedResponse?.envelope?.payload?.result;
       if (typeof bundle?.encoded !== 'string' || bundle.encoded.length > 256000) return denied();
       const bytes = Uint8Array.from(atob(bundle.encoded), c=>c.charCodeAt(0));
-      if ('sha256:'+sha256Hex(bytes) !== source.enterpriseSettlement.proofDigest) return denied();
+      if ('sha256:'+sha256Hex(bytes) !== source.enterpriseSettlement?.proofDigest) return denied();
       const signed = JSON.parse(new TextDecoder().decode(bytes));
       if (signed.execution?.factoryVersion !== reservation.factoryVersion || signed.localExecution?.ownerScope !== connection.ownerId
         || signed.candidate?.commit !== gate.candidateRevision || signed.localExecution.verifierAllocation !== verifier.executorInvocationId
@@ -106,28 +126,37 @@ export async function projectEnterpriseResult(ctx: MutationCtx, connection: Doc<
       producerInvocationId = signed.localExecution.producerAllocation;
     }
     const verifierFactoryVersion = verifier.factoryConfigurationDigest ?? verifier.metadata?.factoryVersion;
-    const runtimeImage = source.enterpriseSettlement.nativeUsage?.runtimeImage ?? null;
+    const runtimeImage = source.enterpriseSettlement?.nativeUsage?.runtimeImage ?? null;
     const verifierSettlementDigest = verifier.enterpriseSettlement?.digest ?? null;
     if (!source.factoryDefinitionVersionId || !producerInvocationId || !verifier.executorInvocationId || !verifierFactoryVersion
       || producerInvocationId === verifier.executorInvocationId
-      || (reservation.provider === 'isolated-container'
+      || (!reservation ? verifier.attemptPurpose !== 'VERIFICATION'
+        : reservation.provider === 'isolated-container'
         ? !runtimeImage || !verifier.factoryDefinitionVersionId || !verifierSettlementDigest
         : reservation.provider !== 'local-docker' || runtimeImage !== null || verifier.factoryDefinitionVersionId
           || verifierSettlementDigest !== null || verifierFactoryVersion !== reservation.factoryVersion)) {
       reasons.push('RESULT_PROJECTION_INCOMPLETE'); continue;
     }
+    const continuation = publicationState(source);
     results.push({ workOrderId:wo._id, revisionId:wo.currentRevisionId, revision:wo.currentRevisionNumber ?? 1,
       sourceAttemptId:source._id, verificationAttemptId:verifier._id, candidate:gate.candidateRevision,
-      producerInvocationId, provider:reservation.provider, factoryVersion:reservation.factoryVersion, factoryDefinitionVersionId:source.factoryDefinitionVersionId,
+      producerInvocationId, provider:reservation?.provider ?? null, factoryVersion:reservation ? reservation.factoryVersion : source.factoryConfigurationDigest, factoryDefinitionVersionId:source.factoryDefinitionVersionId,
       verifierFactoryDefinitionVersionId:verifier.factoryDefinitionVersionId ?? null,
       verifierFactoryVersion, verifierInvocationId:verifier.executorInvocationId,
       runtimeImage,
       qualityContractDigest:wo.qualityContractDigest, verificationContractDigest:wo.verificationContractDigest,
       verificationRunId:gate.verificationRunId, verificationReceiptId:receipt._id, verificationPlanDigest:gate.verificationPlanDigest,
       evidenceSetDigest:gate.evidenceSetDigest, evidenceIds:evidence.map(e=>e!._id),
-      reservationDigest:reservation.digest, settlementDigest:source.enterpriseSettlement.digest, proofDigest:source.enterpriseSettlement.proofDigest,
+      reservationDigest:reservation?.digest ?? null, settlementDigest:accounted ? accounted.settlementDigest : source.enterpriseSettlement!.digest,
+      proofDigest:source.enterpriseSettlement?.proofDigest ?? null,
       verifierSettlementDigest, handoffId:handoff._id,
-      artifactIds:handoff.artifactIds, gate:'PASS', independentlyVerified:true });
+      artifactIds:handoff.artifactIds, gate:'PASS', independentlyVerified:true,
+      accounting: accounted ?? { basis:'DETERMINISTIC_ENGINEERING_ZERO_CHARGE', settlementDigest:source.enterpriseSettlement!.digest, totalCostMicrousd:0,
+        authorizedCeilingMicrousd:reservation.ceilingMicrousd ?? null, reservationIds:[], receiptIds:[], reconciliationIds:[], providerCalls:0 },
+      publication: { state: continuation?.status ?? 'NOT_PUBLISHED', candidateRevision: continuation?.candidateRevision ?? null, publishedAt: continuation?.publishedAt ?? null,
+        publicationValidUntil: continuation?.publicationValidUntil ?? null },
+      worker: { workerId: source.lease?.workerId ?? source.checkpointLease?.workerId ?? null, claimedBy: source.executionClaimedBy ?? null,
+        hostId: source.executorHostId ?? null, sandboxAllocationId: source.sandboxAllocationId ?? null } });
   }
   const assertionProofs = [];
   for (const assertion of assertions) {
@@ -150,12 +179,13 @@ export async function projectEnterpriseResult(ctx: MutationCtx, connection: Doc<
   if (results.length !== workOrders.length) reasons.push('COMPLETE_RESULT_COVERAGE_REQUIRED');
   if (freshUntil <= now) reasons.push('EVIDENCE_EXPIRED');
   const available = !reasons.length;
-  return { schema:'enterprise-result-projection/v1', scope:'ISOLATED_DETERMINISTIC', missionId, ownerId:connection.ownerId,
+  return { schema:'enterprise-result-projection/v1', scope:accountedSeen?'ACCOUNTED_EXECUTION':'ISOLATED_DETERMINISTIC', missionId, ownerId:connection.ownerId,
     tenantId:connection.tenantId, projectId:connection.projectId, plan:scope,
     qualityContract:{revision:plan.revisionNumber,digest:plan.qualityContractDigest},
     status:available?'AVAILABLE':'NOT_AVAILABLE', enterpriseQualityGate:available?'PASS':'NOT_ESTABLISHED',
     ownerAcceptance:mission.state==='DONE'?'ACCEPTED':'PENDING', observedAt:now, freshUntil:available?freshUntil:Math.min(now+60000,connection.expiresAt),
     reasons:[...new Set(reasons)], assertions:available?assertionProofs:[], workOrders:available?results:[], executionAuthority:'NONE',
-    explanation:available?'Independent verification and settlement are current for the exact approved Plan. Owner acceptance is a separate decision. Isolated qualification only.':
+    explanation:available?(accountedSeen?'Independent verification and governed-inference settlement are current for the exact approved Plan. Owner acceptance and publication are separate decisions.'
+      :'Independent verification and settlement are current for the exact approved Plan. Owner acceptance is a separate decision. Isolated qualification only.'):
       'A completed enterprise Result is not currently established. Stored success and narrative summaries do not establish PASS.' };
 }

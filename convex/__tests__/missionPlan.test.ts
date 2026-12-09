@@ -70,6 +70,7 @@ function validPlan(): MissionPlanInput {
         isMutating: false,
         priority: 2,
         riskLevel: "MEDIUM",
+        estimatedCostUsd: 0.5,
         constraints: [],
         requiredApprovals: [],
         dependsOnBlueprintIds: ["implement"],
@@ -190,5 +191,24 @@ describe("Mission plan contract", () => {
     const plan = validPlan();
     plan.workOrderBlueprints = [plan.workOrderBlueprints[0]];
     expect(validateMissionPlan(plan)).toEqual([]);
+  });
+  it("rejects a validator WorkOrder with no approved verifier to freeze", () => {
+    const plan = validPlan();
+    plan.workOrderBlueprints[0].implementationPolicy!.independentVerification = undefined;
+    expect(validateMissionPlan(plan).map((error) => error.code)).toContain("validator-verification-source-required");
+  });
+
+  it("rejects a validator WorkOrder that does not depend on a mutating verifier source", () => {
+    const plan = validPlan();
+    plan.workOrderBlueprints[1].dependsOnBlueprintIds = [];
+    const codes = validateMissionPlan(plan).map((error) => error.code);
+    expect(codes).toContain("validator-verification-source-required");
+    expect(codes).toContain("validator-dependency-required");
+  });
+
+  it("rejects a validator WorkOrder without an execution cost estimate", () => {
+    const plan = validPlan();
+    plan.workOrderBlueprints[1].estimatedCostUsd = undefined;
+    expect(validateMissionPlan(plan).map((error) => error.code)).toContain("validator-cost-estimate-required");
   });
 });

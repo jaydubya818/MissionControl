@@ -1,6 +1,7 @@
-import type {
-  MissionPlanAssertionInput,
-  MissionPlanBlueprintInput,
+import {
+  validatorVerificationSource,
+  type MissionPlanAssertionInput,
+  type MissionPlanBlueprintInput,
 } from "./missionPlan";
 import { specVerificationCheckId, type MissionSpecContent } from "./missionSpec";
 
@@ -8,6 +9,26 @@ const DEFAULT_DENIED_PATHS = [
   ".env*",
   ".github/workflows/**",
 ] as const;
+
+/**
+ * Read-only budget for validators. An enforced verification contract requires
+ * a change budget, and the schema needs a positive file/line limit, but an
+ * empty allowedPaths means the validator may not write anything.
+ */
+function readOnlyValidatorChangeBudget(commandClass: string) {
+  return {
+    maxFilesChanged: 1,
+    maxLinesChanged: 1,
+    allowedPaths: [] as string[],
+    deniedPaths: [...DEFAULT_DENIED_PATHS],
+    allowedCommandClasses: [commandClass],
+    prohibitedCommandClasses: [...PROHIBITED_COMMAND_CLASSES],
+    allowDependencyChanges: false,
+    allowSchemaChanges: false,
+    allowMigrations: false,
+    allowInfrastructureChanges: false,
+  };
+}
 
 const PROHIBITED_COMMAND_CLASSES = [
   "DESTRUCTIVE",
@@ -22,6 +43,62 @@ function unique(values: string[]) {
   return [...new Set(values.map((value) => value.trim()).filter(Boolean))].sort();
 }
 
+
+type ContractVerification = NonNullable<
+  NonNullable<MissionPlanBlueprintInput["implementationPolicy"]>["independentVerification"]
+>;
+
+/**
+ * Frozen Policy V2 verification contract. Shared by implementation WorkOrders
+ * and by read-only validators so a verification WorkOrder can never be
+ * released without one.
+ */
+function buildVerificationContract(input: {
+  verification: ContractVerification;
+  linkedAssertions: MissionPlanAssertionInput[];
+  specVerificationChecks: Array<Record<string, unknown> & { id: string }>;
+  riskLevel: MissionPlanBlueprintInput["riskLevel"];
+}) {
+  const { verification } = input;
+  const verificationCheckId = "mission:independent-verification";
+  const command = {
+    executable: verification.executable,
+    args: verification.args,
+    commandClass: verification.commandClass,
+    timeoutMs: verification.timeoutMs,
+  };
+  return {
+    schemaVersion: 2,
+    enforcementMode: "ENFORCED" as const,
+    checks: [{
+      id: verificationCheckId,
+      name: "Mission independent candidate verification",
+      category: verification.category,
+      verifierId: "factory-command/v1",
+      mandatory: true,
+      acceptanceCriterionIds: input.linkedAssertions.map((assertion) => assertion.assertionId),
+      evidenceCategory: verification.evidenceCategory,
+      command,
+    }, ...input.specVerificationChecks.map((check) => ({
+      ...check,
+      verifierId: "factory-command/v1",
+      command,
+    }))],
+    requiredRisks: [{
+      id: "mission:exact-candidate-integrity",
+      description: "The published candidate may differ from the exact immutable subject independently verified for acceptance.",
+      severity: input.riskLevel,
+      source: "HUMAN_APPROVED" as const,
+      requiredEvidenceIds: [verificationCheckId],
+    }],
+    requireHumanReview: false,
+    independence: {
+      required: true,
+      minimumBoundary: "SEPARATE_ATTEMPT" as const,
+    },
+  };
+}
+
 /**
  * Compiles approved Mission intent into the existing verification-first
  * WorkOrder contract. This function is deliberately pure so plan submission,
@@ -33,6 +110,8 @@ export function compileMissionWorkOrderContract(input: {
   rollbackApproach?: string;
   codeScopes: Array<{ includePaths: string[]; excludePaths: string[] }>;
   spec?: MissionSpecContent;
+  /** Every blueprint of the plan; required to derive a validator's verifier. */
+  allBlueprints?: MissionPlanBlueprintInput[];
 }) {
   const linkedAssertions = input.blueprint.assertionIds.map((assertionId) => {
     const assertion = input.assertions.find((candidate) => candidate.assertionId === assertionId);
@@ -105,6 +184,35 @@ export function compileMissionWorkOrderContract(input: {
     };
   });
 
+  if (input.blueprint.role === "VALIDATOR") {
+    const verification = validatorVerificationSource(input.blueprint, input.allBlueprints ?? []);
+    if (!verification) {
+      throw new Error(`Validator WorkOrder ${input.blueprint.id} has no approved independent verifier to freeze; it cannot be released without a verification contract`);
+    }
+    return {
+      requirements,
+      acceptanceCriteria,
+      requiredApprovals: [],
+      changeBudget: readOnlyValidatorChangeBudget(verification.commandClass),
+      verificationContract: buildVerificationContract({
+        verification,
+        linkedAssertions,
+        specVerificationChecks,
+        riskLevel: input.blueprint.riskLevel,
+      }),
+      metadata: {
+        ...(input.rollbackApproach?.trim() ? { rollbackApproach: input.rollbackApproach.trim() } : {}),
+        ...(linkedVerificationExpectationIds.length > 0 ? { specVerificationExpectationIds: linkedVerificationExpectationIds } : {}),
+        independentVerification: {
+          subject: "IMMUTABLE_CANDIDATE_SHA",
+          verifierId: "factory-command/v1",
+          minimumBoundary: "SEPARATE_ATTEMPT",
+        },
+        planApprovalRequirements: unique(input.blueprint.requiredApprovals),
+      },
+    };
+  }
+
   if (!input.blueprint.isMutating || !policy) {
     const planApprovalRequirements = unique(input.blueprint.requiredApprovals);
     return {
@@ -136,9 +244,6 @@ export function compileMissionWorkOrderContract(input: {
   if (allowedPaths.length === 0) {
     throw new Error("Mutating Mission WorkOrders require at least one approved repository code scope");
   }
-  const verificationCheckId = "mission:independent-verification";
-  const candidateRiskId = "mission:exact-candidate-integrity";
-
   return {
     requirements,
     acceptanceCriteria: acceptanceCriteria.map((criterion) => ({
@@ -180,46 +285,12 @@ export function compileMissionWorkOrderContract(input: {
       allowMigrations: false,
       allowInfrastructureChanges: false,
     },
-    verificationContract: {
-      schemaVersion: 2,
-      enforcementMode: "ENFORCED" as const,
-      checks: [{
-        id: verificationCheckId,
-        name: "Mission independent candidate verification",
-        category: verification.category,
-        verifierId: "factory-command/v1",
-        mandatory: true,
-        acceptanceCriterionIds: linkedAssertions.map((assertion) => assertion.assertionId),
-        evidenceCategory: verification.evidenceCategory,
-        command: {
-          executable: verification.executable,
-          args: verification.args,
-          commandClass: verification.commandClass,
-          timeoutMs: verification.timeoutMs,
-        },
-      }, ...specVerificationChecks.map((check) => ({
-        ...check,
-        verifierId: "factory-command/v1",
-        command: {
-          executable: verification.executable,
-          args: verification.args,
-          commandClass: verification.commandClass,
-          timeoutMs: verification.timeoutMs,
-        },
-      }))],
-      requiredRisks: [{
-        id: candidateRiskId,
-        description: "The published candidate may differ from the exact immutable subject independently verified for acceptance.",
-        severity: input.blueprint.riskLevel,
-        source: "HUMAN_APPROVED" as const,
-        requiredEvidenceIds: [verificationCheckId],
-      }],
-      requireHumanReview: false,
-      independence: {
-        required: true,
-        minimumBoundary: "SEPARATE_ATTEMPT" as const,
-      },
-    },
+    verificationContract: buildVerificationContract({
+      verification,
+      linkedAssertions,
+      specVerificationChecks,
+      riskLevel: input.blueprint.riskLevel,
+    }),
     // Mission Plan approval is the human authorization that releases this
     // exact, SHA-bound contract. Requiring another pre-dispatch HUMAN_REVIEW
     // turns one governed Plan gate into an unbounded series of duplicate human

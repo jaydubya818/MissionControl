@@ -1,6 +1,11 @@
 import { loadActiveFactoryWorkerRuns } from "../lib/factoryWorkerCapacity";
 import { assertCapabilityWorkAuthority, capabilityWorkRestriction } from '../lib/capabilityWorkControl';
 import { reconcileFabObservedCost } from "../lib/fabCostPersistence";
+import {
+  LEASE_SWEEP_GRACE_MS, RESTART_CONTINUATION_ACTOR, buildInterruptionRecord, deriveLastCheckpoint,
+  evaluateAutomaticContinuation, interruptedPortionAccounting, interruptionDisposition, parseInterruptionPacket,
+  type AttemptInterruptionKind,
+} from "../lib/factoryAttemptRecovery";
 import { serviceInternalMutation, serviceInternalQuery, serviceInternalAction, missionAuthorityDatabase } from "../lib/missionScopedFunctions";
 import { serviceAttemptEffects } from "../lib/missionServiceAuthority";
 import { assertEnterpriseAttemptExecution } from "../lib/enterpriseAttemptAccounting";
@@ -61,6 +66,7 @@ import {
 } from "@mission-control/workflow-engine/harness-contract";
 import { deriveVerificationIndependence } from "@mission-control/workflow-engine/verification-independence";
 import { requireRepositoryDispatchAdmission } from "./incidentControls";
+import { discoverValidatorHandoffs, selectAcceptedCandidateAttempt, validatorMissionAdmission } from "../lib/validatorHandoff";
 import { persistPolicyV2Evaluation } from "../lib/policyV2EvaluationPersistence";
 import {
   candidateHygieneDefects,
@@ -99,7 +105,7 @@ import {
 import { executionProfileProjectionBlockers } from "../lib/executionProfile";
 import { COMPANY_PERMISSIONS, requireWorkspaceAccess } from "../lib/companyAccess";
 import { assertAuthorizedDeliveryRecord } from "../lib/deliveryAuthorization";
-import { buildLocalCandidateRecoveryRows, buildVerificationCandidateContinuation } from "../lib/localCandidateRecovery";
+import { buildLocalCandidateRecoveryRows, buildValidatorCandidateAdoption, buildVerificationCandidateContinuation } from "../lib/localCandidateRecovery";
 import { assertQualificationActivation } from "../lib/factoryQualificationScope";
 import { offlineAttemptSourceCurrentnessIssues } from "../lib/factoryAttempt";
 import { validateOfflineAttemptEvidence } from "../lib/offlineAttemptEvidence";
@@ -1100,6 +1106,9 @@ export const claimInternal = serviceInternalMutation(["attempts.claim", "verific
       },
       metadata: { configurationSnapshot: true, secretValuesIncluded: false },
     });
+    // Event-driven lost-lease sweep: one check at expiry (rescheduled only if renewed), so an
+    // Attempt whose worker never returns is still closed. No polling and no cron.
+    if (!resumedOwnLease) await armLeaseSweep(ctx, run._id, decision.lease);
     return {
       claimed: true as const,
       reclaimed: decision.reclaimed,
@@ -1485,6 +1494,7 @@ export const reportInternal = serviceInternalMutation(["attempts.report"])({
       || !await factoryLeaseRegistrationIsCurrent(ctx, run)) {
       throw new Error("Factory attempt report requires the active matching lease.");
     }
+    if (args.packet?.interruption !== undefined) return await recordGracefulInterruption(ctx, run, args.packet);
     if ((run.executionManifest as any)?.version === "factory-execution-manifest/v4") {
       const issues = await offlineAttemptAuthorityIssues(ctx, run, args, Date.now());
       if (issues.length) throw new Error(`Offline Attempt report is not current (${issues.join(",")}).`);
@@ -2019,6 +2029,7 @@ export const reportVerificationInternal = serviceInternalMutation(["verification
       || !await factoryLeaseRegistrationIsCurrent(ctx, run)) {
       throw new Error("Verification report requires the active matching Verification Attempt lease.");
     }
+    if (args.packet?.interruption !== undefined) return await recordGracefulInterruption(ctx, run, args.packet);
     if ((run.executionManifest as any)?.version === "factory-execution-manifest/v4") {
       const issues = await offlineAttemptAuthorityIssues(ctx, run, args, now);
       if (issues.length) throw new Error(`Offline verifier authority is not current (${issues.join(",")}).`);
@@ -2877,6 +2888,122 @@ export const recoverLocalCandidate = mutation({
   },
 });
 
+export const verifyAcceptedCandidate = mutation({
+  args: {
+    workOrderId: v.id("workOrders"),
+    predecessorWorkOrderId: v.id("workOrders"),
+    expectedCandidateSha: v.string(),
+    reason: v.string(),
+  },
+  handler: verifyAcceptedCandidateHandler,
+});
+
+/** Runs a VALIDATOR WorkOrder's own frozen verification contract, as a separate
+ * Policy V2 Verification Attempt, against the exact candidate of an accepted
+ * predecessor WorkOrder in the same Mission. No executor is replayed and the
+ * predecessor is never mutated. */
+export async function verifyAcceptedCandidateHandler(ctx: MutationCtx, args: {
+  workOrderId: Id<"workOrders">; predecessorWorkOrderId: Id<"workOrders">; expectedCandidateSha: string; reason: string;
+}, scheduleVerification: typeof schedulePolicyV2VerificationAttempt = schedulePolicyV2VerificationAttempt,
+  /** Set only by the signed `verification.adopt-candidate` service command. A service may START verification of
+   * an already human-accepted candidate; it never accepts, approves or publishes anything. */
+  serviceActorId?: string) {
+  const reason = args.reason.trim();
+  if (reason.length < 10 || reason.length > 1_000) {
+    throw new Error("Validator verification requires a reason between 10 and 1,000 characters.");
+  }
+  const [validator, predecessor] = await Promise.all([ctx.db.get(args.workOrderId), ctx.db.get(args.predecessorWorkOrderId)]);
+  if (!validator || !validator.projectId || !validator.tenantId || !predecessor) {
+    throw new Error("WorkOrder is unavailable or unauthorized.");
+  }
+  const access = serviceActorId ? null : await requireWorkspaceAccess(ctx, validator.tenantId, validator.projectId, {
+    permission: COMPANY_PERMISSIONS.DISPATCH_WORK,
+  });
+  if (access) assertAuthorizedDeliveryRecord(access, validator);
+  if (validator.missionRole !== "VALIDATOR" || !validator.missionId) {
+    throw new Error("Only a Mission validator WorkOrder can verify a predecessor candidate.");
+  }
+  if (validator.verificationContract?.schemaVersion !== 2 || validator.verificationContract.enforcementMode !== "ENFORCED"
+    || !validator.verificationContractDigest) {
+    throw new Error("The validator has no enforced frozen verification contract.");
+  }
+  if (serviceActorId) {
+    // Automation may only start a validator that is fully frozen and Mission-admissible; the human path keeps its
+    // own (approval-bearing) checks. Re-checked here, inside the transaction, never trusting the discovery query.
+    if (!validator.changeBudget) throw new Error("The validator has no frozen change budget.");
+    const admission = await validatorMissionAdmission(ctx.db, validator, validator.missionId ? await ctx.db.get(validator.missionId) : null);
+    if (!admission.ok) throw new Error(`Mission WorkOrder is not dispatchable (${admission.reason})`);
+  }
+  if (predecessor.missionId !== validator.missionId || predecessor.tenantId !== validator.tenantId
+    || predecessor.projectId !== validator.projectId || predecessor.repositoryId !== validator.repositoryId) {
+    throw new Error("The predecessor is outside the validator's Mission, workspace and repository.");
+  }
+  if (predecessor.state !== "DONE" || predecessor.acceptedRevisionNumber === undefined) {
+    throw new Error("Only a predecessor WorkOrder that has been accepted can supply a candidate for validation.");
+  }
+  const predecessorAttempts = await ctx.db.query("workflowRuns")
+    .withIndex("by_work_order", (q: any) => q.eq("workOrderId", predecessor._id)).collect();
+  const source = selectAcceptedCandidateAttempt(predecessorAttempts, predecessor.acceptedRevisionNumber, args.expectedCandidateSha);
+  if (!source) throw new Error("The expected sha is not the exact accepted candidate of the predecessor WorkOrder.");
+  const subject = source.verificationSubject as any;
+  if (subject.version !== 2) {
+    throw new Error("Validator verification requires a version-2 Git candidate subject.");
+  }
+  const actorId = serviceActorId
+    ? serviceActorId
+    : access!.membership.operatorId ? String(access!.membership.operatorId) : "demo:company-administrator";
+  const attempts = await ctx.db.query("workflowRuns")
+    .withIndex("by_work_order", (q: any) => q.eq("workOrderId", validator._id)).collect();
+  let adopted: any = attempts.find((attempt: any) => attempt.metadata?.validatorCandidateAdoption?.predecessorAttemptId === source._id
+    && attempt.workOrderRevisionNumber === (validator.currentRevisionNumber ?? 1)
+    && attempt.verificationContractDigest === validator.verificationContractDigest);
+  const now = Date.now();
+  if (!adopted) {
+    const adoptionRunId = Math.random().toString(36).slice(2, 10);
+    const row = buildValidatorCandidateAdoption({ predecessorAttempt: source, validatorWorkOrder: validator,
+      adoptionRunId, requestedAt: now, actorId, reason });
+    await assertCapabilityWorkAuthority(ctx, source);
+    const adoptionId = await ctx.db.insert("workflowRuns", { ...row, capabilityAuthorities: source.capabilityAuthorities });
+    const { subjectId: _subjectId, digest: _digest, pullRequest: _pullRequest, ...identity } = subject;
+    const adoptedSubject = createPrepublicationGitVerificationSubject({ ...identity,
+      workOrderId: String(validator._id), workOrderRevisionNumber: validator.currentRevisionNumber ?? 1,
+      verificationContractDigest: validator.verificationContractDigest, sourceAttemptId: String(adoptionId) } as any);
+    await ctx.db.patch(adoptionId, { verificationSubject: adoptedSubject as any, candidateReadyAt: now,
+      executionBaseSha: source.executionBaseSha, headSha: source.headSha, treeSha: source.treeSha });
+    adopted = await ctx.db.get(adoptionId);
+    if (!adopted) throw new Error("Candidate adoption was not durably created.");
+    await insertEvent(ctx, adopted, { idempotencyKey: `validator-candidate-adoption:${String(source._id)}:${String(adoptionId)}`,
+      eventType: "CANDIDATE_READY", workflowStep: "candidate-adoption", actor: serviceActorId ? actorId : `human:${actorId}`,
+      status: "COMPLETED", startedAt: now, endedAt: now, commandSummary: reason,
+      metadata: { predecessorAttemptId: source._id, predecessorWorkOrderId: predecessor._id,
+        candidateSha: source.headSha, treeSha: source.treeSha, sourceRevision: source.executionBaseSha, executorReplay: false } });
+  }
+  return await scheduleVerification(ctx, validator, adopted);
+}
+
+export const verifyAcceptedCandidateServiceInternal = internalMutation({
+  args: {
+    workOrderId: v.id("workOrders"),
+    predecessorWorkOrderId: v.id("workOrders"),
+    expectedCandidateSha: v.string(),
+    reason: v.string(),
+    serviceActorId: v.string(),
+  },
+  handler: async (ctx, { serviceActorId, ...args }) =>
+    verifyAcceptedCandidateHandler(ctx, args, schedulePolicyV2VerificationAttempt, serviceActorId),
+});
+
+/** Read-only discovery for the orchestration server's validator handoff dispatcher (service-authenticated through
+ * `serviceCommands:listValidatorHandoffs`). It decides nothing: `verifyAcceptedCandidateServiceInternal` re-checks. */
+export const listValidatorHandoffsInternal = internalQuery({
+  args: {
+    projectId: v.id("projects"),
+    repositoryId: v.id("workspaceRepositories"),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => discoverValidatorHandoffs(ctx.db, args),
+});
+
 export const retryVerification = mutation({
   args: {
     workOrderId: v.id("workOrders"),
@@ -3036,7 +3163,7 @@ export async function retryVerificationHandler(ctx: MutationCtx, args: {
     return result;
 }
 
-async function resolveVerificationCandidateProducerAttempt(ctx: any, sourceAttempt: any) {
+export async function resolveVerificationCandidateProducerAttempt(ctx: any, sourceAttempt: any) {
   const seen = new Set<string>();
   let current = sourceAttempt;
   for (let depth = 0; depth < 16; depth += 1) {
@@ -3045,6 +3172,31 @@ async function resolveVerificationCandidateProducerAttempt(ctx: any, sourceAttem
       throw new Error("Verification candidate continuation contains a cyclic producer lineage.");
     }
     seen.add(currentId);
+    const adoption = current.metadata?.validatorCandidateAdoption;
+    if (adoption) {
+      const predecessor = await ctx.db.get(adoption.predecessorAttemptId);
+      if (!predecessor
+        || predecessor.attemptPurpose !== "IMPLEMENTATION"
+        || predecessor.status !== "COMPLETED"
+        || predecessor.workOrderId !== adoption.predecessorWorkOrderId
+        || predecessor.workOrderId === current.workOrderId
+        || predecessor.missionId !== current.missionId
+        || predecessor.projectId !== current.projectId
+        || predecessor.tenantId !== current.tenantId
+        || predecessor.repositoryId !== current.repositoryId
+        || adoption.predecessorExecutionManifestDigest !== predecessor.executionManifestDigest
+        || predecessor.executionBaseSha !== current.executionBaseSha
+        || predecessor.headSha !== current.headSha
+        || predecessor.treeSha !== current.treeSha
+        || predecessor.worktree !== current.worktree
+        || adoption.candidateSha !== current.headSha
+        || adoption.treeSha !== current.treeSha
+        || adoption.sourceRevision !== current.executionBaseSha) {
+        throw new Error("Validator candidate adoption no longer matches its immutable producer lineage.");
+      }
+      current = predecessor;
+      continue;
+    }
     const continuation = current.metadata?.verificationCandidateContinuation;
     if (!continuation) return current;
     const parent = await ctx.db.get(continuation.sourceAttemptId);
@@ -4007,25 +4159,70 @@ function mutationWorkerIdentity(args: {
   };
 }
 
-async function failLostAttempt(ctx: any, run: any, reason: string) {
+/**
+ * The single terminal transition for an Attempt whose execution ownership ended without a
+ * result: a lease that expired (crash, hang, SIGKILL; disposition LOST) or a worker that
+ * announced its own graceful stop (disposition INTERRUPTED). It records the exact holder and
+ * last durable checkpoint, charges the interrupted portion once, preserves the workspace and
+ * queues the policy-governed continuation decision. Idempotent: a closed Attempt is left alone.
+ */
+async function failLostAttempt(
+  ctx: any,
+  run: any,
+  reason: string,
+  kind: AttemptInterruptionKind = "LEASE_EXPIRED",
+) {
+  const disposition = interruptionDisposition(kind);
+  if (!["PENDING", "RUNNING"].includes(run.status)) {
+    return {
+      claimed: false as const,
+      reason: "attempt-already-closed",
+      disposition,
+      retryRequired: true as const,
+      terminal: true as const,
+    };
+  }
   const now = Date.now();
   const remoteFailure = lostFactoryAttemptFailure({
     executionBackend: factoryExecutionManifestBackend(run.executionManifest),
   });
+  const [events, artifacts] = await Promise.all([
+    ctx.db.query("runEvents").withIndex("by_run_sequence", (q: any) => q.eq("workflowRunId", run._id)).order("desc").take(200),
+    ctx.db.query("runArtifacts").withIndex("by_run", (q: any) => q.eq("workflowRunId", run._id)).order("desc").take(50),
+  ]);
+  const interruption = buildInterruptionRecord({
+    kind,
+    reason,
+    now,
+    lease: run.lease,
+    lastCheckpoint: deriveLastCheckpoint({ run, events, artifacts }),
+    accounting: interruptedPortionAccounting({
+      kind,
+      lease: run.lease,
+      now,
+      costAuthorization: run.executionCostAuthorization,
+      reservedCostUsd: run.reservedCostUsd,
+    }),
+  });
+  const verifier = run.attemptPurpose === "VERIFICATION";
   await ctx.db.patch(run._id, {
     status: "FAILED",
     completedAt: now,
     failureReason: reason,
     lease: undefined,
     executionPhase: "TERMINAL",
-    runtimeDisposition: "LOST",
+    runtimeDisposition: disposition,
     runtimeDispositionReason: reason,
     runtimeReconciledAt: now,
     ...remoteFailure,
     steps: reconcileTerminalWorkflowSteps(run.steps, "FAILED", reason, now),
+    // A superseded verifier no longer shadows its subject, so a fresh Verification Attempt can bind to it.
+    metadata: { ...(run.metadata ?? {}), interruption, ...(verifier ? { verificationSupersededAt: now, verificationSupersededReason: reason } : {}) },
   });
   await insertEvent(ctx, run, {
-    idempotencyKey: `factory-worker-lost:${run.runId}:${run.lease?.leaseId ?? "unowned"}`,
+    idempotencyKey: kind === "GRACEFUL_SHUTDOWN"
+      ? `factory-worker-interrupted:${run.runId}:${run.lease?.leaseId ?? "unowned"}`
+      : `factory-worker-lost:${run.runId}:${run.lease?.leaseId ?? "unowned"}`,
     eventType: "RUN_FAILED",
     workflowStep: run.steps[run.currentStepIndex]?.stepId,
     actor: "service:factory-control-plane",
@@ -4034,12 +4231,18 @@ async function failLostAttempt(ctx: any, run: any, reason: string) {
     endedAt: now,
     errorCategory: "FACTORY_WORKER_LOST",
     errorSummary: reason,
-    commandSummary: "Worker ownership lost; replacement Attempt lineage required",
+    commandSummary: kind === "GRACEFUL_SHUTDOWN"
+      ? "Worker stopped gracefully; replacement Attempt lineage required"
+      : "Worker ownership lost; replacement Attempt lineage required",
     metadata: {
-      disposition: "LOST",
+      disposition,
+      interruptionKind: kind,
       priorLeaseId: run.lease?.leaseId,
       priorWorkerId: run.lease?.workerId,
       priorWorkerSessionId: run.lease?.workerSessionId,
+      priorWorkerGeneration: run.lease?.workerGeneration,
+      lastCheckpoint: interruption.lastCheckpoint,
+      accounting: interruption.accounting,
       workspaceCleanup: "PRESERVE_FOR_OPERATOR_INSPECTION",
       ...remoteFailure,
     },
@@ -4051,15 +4254,215 @@ async function failLostAttempt(ctx: any, run: any, reason: string) {
       eventType: "RUN_FAILED",
       summary: reason,
     });
+    await ctx.scheduler.runAfter(0, internal.factory.attempts.continueInterruptedAttemptInternal, {
+      workflowRunId: run._id,
+    });
   }
   return {
     claimed: false as const,
     reason: "worker-lease-lost-new-attempt-required",
-    disposition: "LOST" as const,
+    disposition,
     retryRequired: true as const,
     terminal: true as const,
   };
 }
+
+/** Arms the one-shot check that closes a lease nobody renewed or claimed. */
+async function armLeaseSweep(ctx: any, workflowRunId: any, lease: { leaseId: string; expiresAt: number }) {
+  await ctx.scheduler.runAt(lease.expiresAt + LEASE_SWEEP_GRACE_MS, internal.factory.attempts.sweepLeaseInternal, {
+    workflowRunId,
+    leaseId: lease.leaseId,
+  });
+}
+
+/** The holder of an active lease announces its own stop; nobody else can close another's lease. */
+async function recordGracefulInterruption(ctx: any, run: any, packet: unknown) {
+  const { reason } = parseInterruptionPacket(packet);
+  // A recoverable publication checkpoint is never closed as interrupted: a provider write may be in
+  // flight, so it keeps its existing lease-expiry reconciliation (read-only, no second publication).
+  if (!factoryAttemptRequiresReplacementOnClaim({
+    status: run.status,
+    lease: { ...run.lease, expiresAt: 0 },
+    continuationStatus: run.factoryContinuation?.status,
+    validatedReadOnlyCandidateRecovery: await validateReadOnlyCandidateRecovery(ctx, run),
+    now: Date.now(),
+  })) return { accepted: true as const, interrupted: false as const, reason: "recoverable-checkpoint-left-to-lease-expiry" };
+  const closed = await failLostAttempt(ctx, run, `Worker stopped gracefully: ${reason}`, "GRACEFUL_SHUTDOWN");
+  return { accepted: true as const, interrupted: true as const, disposition: closed.disposition };
+}
+
+/**
+ * Lost-lease sweeper. Armed once per claimed lease for its expiry; if the holder renewed it, the
+ * check moves to the new expiry, so the cost is about one call per lease duration per running
+ * Attempt and nothing while idle. It closes an expired lease exactly as the next claim would,
+ * without waiting for a claim that may never come (the worker never restarts).
+ */
+export const sweepLeaseInternal = internalMutation({
+  args: { workflowRunId: v.id("workflowRuns"), leaseId: v.string() },
+  handler: async (ctx, args) => {
+    const run = await ctx.db.get(args.workflowRunId);
+    if (!run || run.status !== "RUNNING" || !run.lease) return { swept: false as const, reason: "attempt-not-running" };
+    if (run.lease.leaseId !== args.leaseId) return { swept: false as const, reason: "lease-superseded" };
+    const now = Date.now();
+    if (run.lease.expiresAt > now) {
+      await armLeaseSweep(ctx, run._id, run.lease);
+      return { swept: false as const, reason: "lease-renewed" };
+    }
+    // The claim path's own exemptions: recoverable publication checkpoints and read-only candidate recovery.
+    const readOnlyCandidateRecovery = await validateReadOnlyCandidateRecovery(ctx, run);
+    if (!factoryAttemptRequiresReplacementOnClaim({
+      status: run.status,
+      lease: run.lease,
+      continuationStatus: run.factoryContinuation?.status,
+      validatedReadOnlyCandidateRecovery: readOnlyCandidateRecovery,
+      now,
+    })) return { swept: false as const, reason: "recoverable-checkpoint" };
+    const closed = await failLostAttempt(
+      ctx,
+      run,
+      "The execution lease expired and no worker claimed it; closed by the lost-lease sweeper.",
+    );
+    return { swept: true as const, disposition: closed.disposition };
+  },
+});
+
+/**
+ * Policy-governed continuation of an interrupted (INTERRUPTED or LOST) Attempt. A replacement
+ * Attempt is dispatched at most once, by the system, for the same authorized WorkOrder revision, inside
+ * the frozen Factory budget; it needs no new human approval and exceeds none. A candidate is never
+ * re-executed: an interrupted Verification Attempt is re-bound to the exact same candidate instead.
+ * Every outcome is recorded once on the interrupted Attempt; a denial hands the decision to a human.
+ */
+export const continueInterruptedAttemptInternal = internalMutation({
+  args: { workflowRunId: v.id("workflowRuns"), deferrals: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const prior = await ctx.db.get(args.workflowRunId);
+    if (!prior?.workOrderId) return { continued: false as const, reason: "attempt-not-found" };
+    const allowedKey = `restart-continuation:${prior._id}`;
+    const deniedKey = `restart-continuation-denied:${prior._id}`;
+    for (const key of [allowedKey, deniedKey]) {
+      const done = await ctx.db.query("runEvents").withIndex("by_idempotency", (q: any) => q.eq("idempotencyKey", key)).first();
+      if (done) return { continued: key === allowedKey, reason: "decision-already-recorded" };
+    }
+    const workOrder = await ctx.db.get(prior.workOrderId);
+    // The WorkOrder outcome sync was queued with the closure and clears the execution slot. Dispatching
+    // before it ran would let it overwrite the replacement Attempt's state, so wait for it (bounded).
+    if (workOrder?.currentExecutionRunId === prior._id && (args.deferrals ?? 0) < 5) {
+      await ctx.scheduler.runAfter(2_000, internal.factory.attempts.continueInterruptedAttemptInternal, {
+        workflowRunId: prior._id,
+        deferrals: (args.deferrals ?? 0) + 1,
+      });
+      return { continued: false as const, reason: "awaiting-work-order-sync" };
+    }
+    const now = Date.now();
+    const verifier = prior.attemptPurpose === "VERIFICATION";
+    const [attempts, version, source] = await Promise.all([
+      ctx.db.query("workflowRuns").withIndex("by_work_order", (q: any) => q.eq("workOrderId", prior.workOrderId)).collect(),
+      prior.factoryDefinitionVersionId ? ctx.db.get(prior.factoryDefinitionVersionId) : null,
+      verifier && prior.verificationAttemptBinding?.sourceAttemptId ? ctx.db.get(prior.verificationAttemptBinding.sourceAttemptId) : null,
+    ]);
+    const currentCandidateSource = [...attempts]
+      .filter((attempt: any) => attempt.attemptPurpose === "IMPLEMENTATION" && Number.isFinite(attempt.candidateReadyAt))
+      .sort((left: any, right: any) => (right.candidateReadyAt ?? 0) - (left.candidateReadyAt ?? 0)
+        || right.startedAt - left.startedAt || String(right._id).localeCompare(String(left._id)))[0];
+    const decision = evaluateAutomaticContinuation({
+      prior, workOrder, attempts, budget: version?.budget, verificationSource: source ?? undefined,
+      currentCandidateSourceId: currentCandidateSource ? String(currentCandidateSource._id) : undefined, now,
+    });
+    const disposition = prior.runtimeDisposition;
+    const reason = `Automatic continuation after ${disposition} Attempt ${prior.runId}; same authorized WorkOrder revision, inside the frozen Factory budget.`;
+    let replacement: any;
+    let denial: string | undefined = decision.allowed ? undefined : decision.reason;
+    if (decision.allowed) {
+      try {
+        replacement = verifier
+          ? (await ctx.runMutation(internal.factory.attempts.rebindInterruptedVerificationInternal, { priorAttemptId: prior._id, reason })).workflowRun
+          : (await ctx.runMutation(internal.workOrders.dispatchServiceInternal, {
+            workOrderId: prior.workOrderId,
+            workflowId: workOrder!.workflowId,
+            actorType: "SYSTEM",
+            actorId: RESTART_CONTINUATION_ACTOR,
+            idempotencyKey: allowedKey,
+            runtime: "Mission Control restart recovery",
+            repositoryId: prior.repositoryId,
+            codeScopeIds: workOrder!.codeScopeIds,
+            executionEnvironment: workOrder!.executionEnvironment ?? "LOCAL",
+            executorHostId: prior.executorHostId,
+            factoryDefinitionVersionId: prior.factoryDefinitionVersionId,
+            retryOfWorkflowRunId: prior._id,
+            retryReason: reason,
+          }))?.run;
+        if (!replacement) denial = "DISPATCH_RETURNED_NO_ATTEMPT";
+      } catch (error) {
+        denial = `DISPATCH_REJECTED:${String((error as Error)?.message ?? error).slice(0, 300)}`;
+      }
+    }
+    if (replacement && decision.allowed) {
+      await ctx.db.patch(replacement._id, {
+        metadata: {
+          ...(replacement.metadata ?? {}),
+          restartContinuation: {
+            ofAttemptId: prior._id, ofRunId: prior.runId, disposition, kind: decision.kind,
+            interruptionKind: prior.metadata?.interruption?.kind, decidedAt: now,
+            attemptsUsedBefore: decision.attemptsUsed, consumedRuntimeMs: decision.consumedRuntimeMs,
+            consumedCostUsd: decision.consumedCostUsd,
+          },
+        },
+      });
+      await insertEvent(ctx, prior, {
+        idempotencyKey: allowedKey, eventType: "RETRY_STARTED", workflowStep: "restart-recovery",
+        actor: RESTART_CONTINUATION_ACTOR, status: "COMPLETED", startedAt: now, endedAt: now,
+        commandSummary: reason,
+        metadata: { replacementAttemptId: replacement._id, replacementRunId: replacement.runId, continuationKind: decision.kind,
+          attemptsUsedBefore: decision.attemptsUsed, consumedRuntimeMs: decision.consumedRuntimeMs, consumedCostUsd: decision.consumedCostUsd },
+      });
+      return { continued: true as const, replacementAttemptId: replacement._id, kind: decision.kind };
+    }
+    await insertEvent(ctx, prior, {
+      idempotencyKey: deniedKey, eventType: "HUMAN_INTERVENTION_REQUESTED", workflowStep: "restart-recovery",
+      actor: RESTART_CONTINUATION_ACTOR, status: "FAILED", startedAt: now, endedAt: now,
+      errorSummary: `Automatic continuation denied (${denial}).`,
+      commandSummary: "Automatic restart continuation denied; a human must retry or revise",
+      metadata: { denial, disposition },
+    });
+    if (workOrder && workOrder.currentExecutionRunId === undefined) {
+      await ctx.db.patch(workOrder._id, {
+        requiredHumanAction: `Attempt ${prior.runId} was ${String(disposition).toLowerCase()} by a worker restart; automatic continuation was denied (${denial}). Review, then retry or revise the work order.`,
+        updatedAt: now,
+      });
+    }
+    return { continued: false as const, reason: denial! };
+  },
+});
+
+/** Re-binds an interrupted Verification Attempt to the exact candidate it was verifying. */
+export const rebindInterruptedVerificationInternal = internalMutation({
+  args: { priorAttemptId: v.id("workflowRuns"), reason: v.string() },
+  handler: async (ctx, args) => {
+    const prior = await ctx.db.get(args.priorAttemptId);
+    const binding = prior?.verificationAttemptBinding;
+    const [source, workOrder] = await Promise.all([
+      binding?.sourceAttemptId ? ctx.db.get(binding.sourceAttemptId) : null,
+      prior?.workOrderId ? ctx.db.get(prior.workOrderId) : null,
+    ]);
+    if (!prior || !binding || !source || !workOrder || prior.attemptPurpose !== "VERIFICATION") {
+      throw new Error("Interrupted verification continuation lost its exact candidate binding.");
+    }
+    const result = await schedulePolicyV2VerificationAttempt(ctx, workOrder, source);
+    const next = result.workflowRun.verificationAttemptBinding as any;
+    if (next?.verificationSubjectDigest !== binding.verificationSubjectDigest
+      || next?.verificationSubject?.candidateSha !== (binding.verificationSubject as any)?.candidateSha
+      || next?.sourceAttemptId !== binding.sourceAttemptId) {
+      throw new Error("Re-bound verification does not bind the exact interrupted candidate.");
+    }
+    if (result.created) {
+      await ctx.db.patch(result.workflowRun._id, {
+        metadata: { ...(result.workflowRun.metadata ?? {}), retryOfWorkflowRunId: prior._id, retryOfRunId: prior.runId, retryReason: args.reason },
+      });
+    }
+    return result;
+  },
+});
 
 async function failExpiredUnclaimedOfflineAttempt(ctx: any, run: any) {
   const now = Date.now();

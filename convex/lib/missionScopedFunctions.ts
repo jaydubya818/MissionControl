@@ -55,7 +55,7 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
   const invalidate = (id: string) => { applicationBindings = undefined; legacyAllowed.invalidate(); rowCache.clear(); decisions.clear(); resourceDecisions.clear(); completedReads.clear(); authorizationEpoch++; };
   function applicationFactoryBindings() {
     return applicationBindings ??= (async () => {
-      if (!application?.missionId || !["enterprise.read", "enterprise.result"].includes(application.request.operation)) return [];
+      if (!application?.missionId || !["enterprise.read", "enterprise.result", "enterprise.artifact"].includes(application.request.operation)) return [];
       const runs = await raw.query("workflowRuns").withIndex("by_mission", q => q.eq("missionId", application.missionId as any)).take(1001);
       if (runs.length > 1000) return [];
       const result: {versionId: string; policyId: string}[] = [];
@@ -191,7 +191,15 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
         : configurationRow;
     const referenceRow = service ? serviceInputLineageRow(lineageRow, table, service) : lineageRow;
     if (!references.has(referenceRow)) references.set(referenceRow, lineage.references(referenceRow, table));
-    for (const id of references.get(referenceRow)!) {
+    // A dependency that explicitly belongs to a Mission (typed `missionId`) or to a WorkOrder (typed `workOrderId`, e.g.
+    // its revisions and tasks) is authorized by that owner's access decision plus the edge consistency check below. Its
+    // own provenance (revision chains, receipts, evidence, traces) is history owned by the same Mission and is not
+    // re-walked, so the cost of authorizing a row does not grow with the Mission's execution history. Roots, service and
+    // application paths keep the full closure, and rows without an explicit owner keep the full bounded closure.
+    const ownerTable = (key: string) => typeof row[key] === "string" ? lineage.tableOf(row[key]) : null;
+    const ownMission = !service && !application && hasAncestor && table !== "missions"
+      ? (ownerTable("missionId") === "missions" ? row.missionId : ownerTable("workOrderId") === "workOrders" ? row.workOrderId : undefined) : undefined;
+    for (const id of ownMission ? [ownMission] : references.get(referenceRow)!) {
       const parent = await read(id);
       // Edge consistency is checked even when a completed closure visited its parent.
       if (!parent || (row.tenantId && parent.tenantId && row.tenantId !== parent.tenantId)
@@ -209,7 +217,7 @@ export function missionScopedContext<T extends Context>(ctx: T, writeCapability:
     }
     if (application && table === "policyEnvelopes") {
       if (capability !== "READ"
-        || !["enterprise.read", "enterprise.result"].includes(application.request.operation)
+        || !["enterprise.read", "enterprise.result", "enterprise.artifact"].includes(application.request.operation)
         || row.projectId !== application.connection.projectId || row.tenantId !== application.connection.tenantId) return false;
       // The fixed status/Result projection loads verifier configuration directly.
       // Only exact run-and-version bindings in its authenticated Mission qualify.
@@ -419,6 +427,13 @@ export const action: typeof rawAction = ((definition: any) => rawAction({ ...def
     return definition.handler(ctx, args);
   },
 })) as typeof rawAction;
+
+/**
+ * Actions authenticated by a signed service-command envelope (HMAC, capability, replay protection and repository
+ * scope are verified inside the handler by `authorize`/`claimScoped`). They carry no Convex user identity, so the
+ * human-identity guard on `action` must not apply to them. Everything else keeps `action`.
+ */
+export const serviceCommandAction: typeof rawAction = ((definition: any) => rawAction(definition)) as typeof rawAction;
 
 const serviceClaimValidator = v.optional(v.object({
   serviceId: v.string(), workflowRunId: v.id("workflowRuns"), capability: v.string(), expiresAt: v.number(),

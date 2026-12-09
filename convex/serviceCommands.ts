@@ -1,6 +1,6 @@
 import { serviceAttemptEffects } from "./lib/missionServiceAuthority";
 import { v, ConvexError } from "convex/values";
-import { missionAuthorityDatabase, missionServiceBinding, action, serviceAttemptAction, bindServiceAttempt, serviceInternalMutation, internalMutation, internalQuery } from "./lib/missionScopedFunctions";
+import { missionAuthorityDatabase, missionServiceBinding, action, serviceAttemptAction, serviceCommandAction, bindServiceAttempt, serviceInternalMutation, internalMutation, internalQuery } from "./lib/missionScopedFunctions";
 import { internal } from "./_generated/api";
 import { makeFunctionReference } from "convex/server";
 import type { Id } from "./_generated/dataModel";
@@ -266,7 +266,7 @@ export const complete = serviceInternalMutation(Object.keys(serviceAttemptEffect
   },
 });
 
-export const bindGithubInstallation = action({
+export const bindGithubInstallation = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "github.installation.bind");
@@ -305,7 +305,7 @@ export const bindGithubInstallation = action({
   },
 });
 
-export const ingestGithubPrEvidence = action({
+export const ingestGithubPrEvidence = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "github.pr-evidence.ingest");
@@ -332,7 +332,7 @@ export const ingestGithubPrEvidence = action({
   },
 });
 
-export const dispatchWorkOrder = action({
+export const dispatchWorkOrder = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "workorders.dispatch");
@@ -377,7 +377,7 @@ export const dispatchWorkOrder = action({
   },
 });
 
-export const ingestReceiptPacket = action({
+export const ingestReceiptPacket = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "receipts.ingest");
@@ -507,7 +507,7 @@ export const reportFactoryAttempt = serviceAttemptAction({
   },
 });
 
-export const reserveProviderRequest = action({
+export const reserveProviderRequest = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "provider-liability.reserve");
@@ -521,7 +521,7 @@ export const reserveProviderRequest = action({
   },
 });
 
-export const recordProviderUsage = action({
+export const recordProviderUsage = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     try {
@@ -554,7 +554,7 @@ export const recordProviderUsage = action({
   },
 });
 
-export const recordGovernedMcpReceipt = action({
+export const recordGovernedMcpReceipt = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "mcp.receipts.append");
@@ -582,7 +582,7 @@ export const recordGovernedMcpReceipt = action({
   },
 });
 
-export const persistInferenceIntent = action({
+export const persistInferenceIntent = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "inference.intents.persist");
@@ -602,7 +602,7 @@ export const persistInferenceIntent = action({
   },
 });
 
-export const claimInferenceIntent = action({
+export const claimInferenceIntent = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "inference.intents.claim");
@@ -625,7 +625,7 @@ export const claimInferenceIntent = action({
   },
 });
 
-export const appendInferenceReceipt = action({
+export const appendInferenceReceipt = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "inference.receipts.append");
@@ -645,7 +645,7 @@ export const appendInferenceReceipt = action({
   },
 });
 
-export const appendInferenceReconciliation = action({
+export const appendInferenceReconciliation = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "inference.reconciliations.append");
@@ -754,7 +754,7 @@ export const reportVerificationAttempt = serviceAttemptAction({
   },
 });
 
-export const recordReviewDecisionCandidate = action({
+export const recordReviewDecisionCandidate = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "review.decision-candidate.record");
@@ -787,7 +787,7 @@ export const recordReviewDecisionCandidate = action({
   },
 });
 
-export const recordResidualReviewAnalysis = action({
+export const recordResidualReviewAnalysis = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "review.residual-analysis.record");
@@ -823,7 +823,7 @@ export const recordResidualReviewAnalysis = action({
   },
 });
 
-export const authorizeFactoryPublication = action({
+export const authorizeFactoryPublication = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "attempts.authorize-publication");
@@ -854,7 +854,7 @@ export const authorizeFactoryPublication = action({
   },
 });
 
-export const listFactorySandboxReconcileCandidates = action({
+export const listFactorySandboxReconcileCandidates = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "sandboxes.list-reconcile");
@@ -886,7 +886,7 @@ export const listFactorySandboxReconcileCandidates = action({
   },
 });
 
-export const reportFactorySandboxReconcile = action({
+export const reportFactorySandboxReconcile = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "sandboxes.report-reconcile");
@@ -913,7 +913,7 @@ export const reportFactorySandboxReconcile = action({
   },
 });
 
-export const reportExactModelRouteHealth = action({
+export const reportExactModelRouteHealth = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(
@@ -960,7 +960,7 @@ export const reportExactModelRouteHealth = action({
   },
 });
 
-export const reportFactoryHost = action({
+export const reportFactoryHost = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "hosts.report");
@@ -987,7 +987,7 @@ export const reportFactoryHost = action({
   },
 });
 
-export const claimExecution = action({
+export const claimExecution = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "executions.claim");
@@ -1017,7 +1017,7 @@ export const claimExecution = action({
   },
 });
 
-export const heartbeatExecution = action({
+export const heartbeatExecution = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "executions.heartbeat");
@@ -1036,7 +1036,7 @@ export const heartbeatExecution = action({
   },
 });
 
-export const reportExecution = action({
+export const reportExecution = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "executions.report");
@@ -1055,7 +1055,7 @@ export const reportExecution = action({
   },
 });
 
-export const finalizeExecution = action({
+export const finalizeExecution = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "executions.finalize");
@@ -1074,7 +1074,99 @@ export const finalizeExecution = action({
   },
 });
 
-export const claimMissionPlanningRun = action({
+export const verifyAcceptedCandidate = serviceCommandAction({
+  args: { envelope, payloadJson: v.string() },
+  handler: async (ctx, args): Promise<any> => {
+    const payload = await authorize(ctx, args.envelope, args.payloadJson, "verification.adopt-candidate");
+    const scope = await ctx.runQuery(internal.serviceCommands.resolveWorkOrderScope, {
+      workOrderId: payload.workOrderId,
+      factoryDefinitionVersionId: payload.factoryDefinitionVersionId,
+    });
+    const receipt = await claimScoped(ctx, args.envelope, scope);
+    try {
+      const result = await ctx.runMutation(internal.factory.attempts.verifyAcceptedCandidateServiceInternal, {
+        workOrderId: payload.workOrderId,
+        predecessorWorkOrderId: payload.predecessorWorkOrderId,
+        expectedCandidateSha: payload.expectedCandidateSha,
+        reason: payload.reason,
+        serviceActorId: `service:${args.envelope.serviceId}`,
+      });
+      await ctx.runMutation(internal.serviceCommands.complete, {
+        receiptId: receipt.receiptId,
+        status: "SUCCEEDED",
+        resultReference: result?.workflowRun?._id ? String(result.workflowRun._id) : undefined,
+      });
+      return result;
+    } catch (error) {
+      await fail(ctx, receipt.receiptId, error);
+      throw error;
+    }
+  },
+});
+
+/** Read-only: which READY validator WorkOrders of one repository may have their verification started by the service
+ * right now (see convex/lib/validatorHandoff.ts). Signed and repository-scoped like the planning claim; it grants
+ * nothing, `verifyAcceptedCandidate` re-validates every condition when it executes. */
+export const listValidatorHandoffs = serviceCommandAction({
+  args: { envelope, payloadJson: v.string() },
+  handler: async (ctx, args): Promise<any> => {
+    const payload = await authorize(ctx, args.envelope, args.payloadJson, "verification.list-handoffs");
+    const scope = await ctx.runQuery(internal.serviceCommands.resolveRepositoryScope, {
+      projectId: payload.projectId,
+      repositoryId: payload.repositoryId,
+    });
+    const receipt = await claimScoped(ctx, args.envelope, scope);
+    try {
+      const result = await ctx.runQuery(internal.factory.attempts.listValidatorHandoffsInternal, {
+        projectId: payload.projectId,
+        repositoryId: payload.repositoryId,
+        limit: payload.limit,
+      });
+      await ctx.runMutation(internal.serviceCommands.complete, {
+        receiptId: receipt.receiptId,
+        status: "SUCCEEDED",
+        resultReference: `${result.eligible.length} eligible`,
+      });
+      return result;
+    } catch (error) {
+      await fail(ctx, receipt.receiptId, error);
+      throw error;
+    }
+  },
+});
+
+export const requestWorkOrderRevision = serviceCommandAction({
+  args: { envelope, payloadJson: v.string() },
+  handler: async (ctx, args): Promise<any> => {
+    const payload = await authorize(ctx, args.envelope, args.payloadJson, "workorders.request-revision");
+    const scope = await ctx.runQuery(internal.serviceCommands.resolveWorkOrderScope, {
+      workOrderId: payload.workOrderId,
+      factoryDefinitionVersionId: payload.factoryDefinitionVersionId,
+    });
+    const receipt = await claimScoped(ctx, args.envelope, scope);
+    try {
+      const result = await ctx.runMutation(internal.workOrders.requestWorkOrderRevisionServiceInternal, {
+        workOrderId: payload.workOrderId,
+        idempotencyKey: payload.idempotencyKey,
+        patch: payload.patch,
+        changeSummary: payload.changeSummary,
+        reason: payload.reason,
+        serviceActorId: `service:${args.envelope.serviceId}`,
+      });
+      await ctx.runMutation(internal.serviceCommands.complete, {
+        receiptId: receipt.receiptId,
+        status: "SUCCEEDED",
+        resultReference: result?.revision?._id ? String(result.revision._id) : undefined,
+      });
+      return result;
+    } catch (error) {
+      await fail(ctx, receipt.receiptId, error);
+      throw error;
+    }
+  },
+});
+
+export const claimMissionPlanningRun = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "planning.claim");
@@ -1106,7 +1198,7 @@ export const claimMissionPlanningRun = action({
   },
 });
 
-export const renewMissionPlanningRun = action({
+export const renewMissionPlanningRun = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "planning.renew");
@@ -1137,7 +1229,7 @@ export const renewMissionPlanningRun = action({
   },
 });
 
-export const reportMissionPlanningRun = action({
+export const reportMissionPlanningRun = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "planning.report");
@@ -1167,7 +1259,7 @@ export const reportMissionPlanningRun = action({
   },
 });
 
-export const inspectMissionIntentContributions = action({
+export const inspectMissionIntentContributions = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "intent.contributions.inspect");
@@ -1194,7 +1286,7 @@ export const inspectMissionIntentContributions = action({
   },
 });
 
-export const draftMissionIntentContribution = action({
+export const draftMissionIntentContribution = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "intent.contributions.draft");
@@ -1218,7 +1310,7 @@ export const draftMissionIntentContribution = action({
   },
 });
 
-export const fileFactoryIncident = action({
+export const fileFactoryIncident = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "incidents.detect");
@@ -1246,7 +1338,7 @@ export const fileFactoryIncident = action({
   },
 });
 
-export const proposeFactoryIncidentAction = action({
+export const proposeFactoryIncidentAction = serviceCommandAction({
   args: { envelope, payloadJson: v.string() },
   handler: async (ctx, args): Promise<any> => {
     const payload = await authorize(ctx, args.envelope, args.payloadJson, "incidents.propose");

@@ -27,6 +27,8 @@ import {
 import { resolveFlag, type FlagRow } from "./lib/flags";
 import { createWorkOrderRecord } from "./lib/workOrderCreate";
 import { compileMissionWorkOrderContract } from "./lib/missionWorkOrderContract";
+import { evaluateMissionPlanAdmission } from "./lib/missionPlanAdmission";
+import { evaluateMissionPlanRouteAdmission } from "./lib/missionPlanRouteAdmission";
 import { compileApprovedPlanQualityContract } from "./lib/qualityContract";
 import {
   loadMissionExecutionState,
@@ -289,6 +291,38 @@ function assertValidPlan(plan: any) {
   const errors = validateMissionPlan(planInput(plan));
   if (errors.length > 0) {
     const error = new Error(`Mission plan is invalid: ${errors.map((item) => item.message).join(" ")}`) as Error & { data?: any };
+    error.data = { code: "MISSION_PLAN_INVALID", errors };
+    throw error;
+  }
+}
+
+/**
+ * Pre-presentation gate. Runs the full release path on the plan without writing anything: structural validation,
+ * compilation of every blueprint's WorkOrder contract, WorkOrder specification validation, honest risk
+ * classification, bounded cost, and (at submission) execution-route admission. A plan that fails never reaches
+ * the human approval queue, and approval re-checks the pure part so a stale or edited plan cannot be released.
+ */
+async function assertPlanAdmitted(
+  ctx: any,
+  mission: Doc<"missions">,
+  plan: any,
+  specLineage: Awaited<ReturnType<typeof loadPlanSpecLineage>>,
+  options: { routes: boolean },
+) {
+  const codeScopes = (await Promise.all((mission.codeScopeIds ?? []).map((scopeId: any) => ctx.db.get(scopeId))))
+    .filter(Boolean) as Array<{ includePaths: string[]; excludePaths: string[] }>;
+  const admission = evaluateMissionPlanAdmission({
+    plan: planInput(plan),
+    mission: { budgetUsd: mission.budgetUsd, context: mission.context },
+    codeScopes,
+    spec: specLineage?.spec.content,
+  });
+  const errors = [...admission.errors];
+  if (errors.length === 0 && options.routes) {
+    errors.push(...(await evaluateMissionPlanRouteAdmission(ctx, { mission, compiled: admission.compiled })).errors);
+  }
+  if (errors.length > 0) {
+    const error = new Error(`Mission plan is not admissible for approval: ${errors.map((item) => item.message).join(" ")}`) as Error & { data?: any };
     error.data = { code: "MISSION_PLAN_INVALID", errors };
     throw error;
   }
@@ -1117,6 +1151,7 @@ export const submitPlan = contributorMutation({
       throw new Error("Plan estimate exceeds the Mission budget");
     }
     const specLineage = await loadPlanSpecLineage(ctx, mission, proposed);
+    await assertPlanAdmitted(ctx, mission, proposed, specLineage, { routes: true });
     const specAnalysis = specLineage ? analyzeBoundPlan(mission, proposed, specLineage) : null;
     const operator = await resolveOperator(ctx);
     const now = Date.now();
@@ -1240,6 +1275,7 @@ export const approvePlan = mutation({
     await assertPlanningPlanBinding(ctx, mission, plan);
     assertValidPlan(plan);
     const specLineage = await loadPlanSpecLineage(ctx, mission, plan);
+    await assertPlanAdmitted(ctx, mission, plan, specLineage, { routes: false });
     const specAnalysis = specLineage ? analyzeBoundPlan(mission, plan, specLineage) : null;
     if (specAnalysis && (!plan.requirementsCoverageProjection || plan.specConsistencyDigest !== specAnalysis.digest || plan.requirementsCoverageProjection.digest !== specAnalysis.coverage.digest)) {
       throw new Error("Mission Plan Spec coverage changed after submission. Create a new Plan revision.");
@@ -1350,6 +1386,13 @@ export const approvePlan = mutation({
         rollbackApproach: plan.rollbackApproach,
         codeScopes,
         spec: specLineage?.spec.content,
+        allBlueprints: plan.workOrderBlueprints.map((candidate: any) => ({
+          ...candidate,
+          priority: candidate.priority ?? 3,
+          riskLevel: candidate.riskLevel ?? "MEDIUM",
+          constraints: candidate.constraints ?? [],
+          requiredApprovals: candidate.requiredApprovals ?? [],
+        })),
       });
       const result = await createWorkOrderRecord(ctx, {
         projectId: args.projectId,

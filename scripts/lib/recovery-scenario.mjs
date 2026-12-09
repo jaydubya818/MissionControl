@@ -15,9 +15,10 @@ export const SCENARIOS = Object.freeze({
     summary: "Graceful worker shutdown (SIGTERM) while one Attempt is RUNNING.",
     signals: [{ signal: "SIGTERM", afterMs: 0 }],
     expected: [
-      "Worker aborts the harness and writes NO terminal outcome (no CANCELED, no FAILED) for the interrupted Attempt.",
-      "Attempt stays RUNNING with its lease until lease.expiresAt (<= 120s after the last renewal).",
-      "After expiry the next claim marks it FAILED with runtimeDisposition LOST, event FACTORY_WORKER_LOST, reason worker-lease-lost-new-attempt-required.",
+      "Worker aborts the harness and writes NO terminal outcome (no CANCELED, no FAILED); it sends one typed GRACEFUL_SHUTDOWN interruption while it still holds the lease.",
+      "Attempt is FAILED with runtimeDisposition INTERRUPTED within seconds (not after lease expiry), lease cleared, metadata.interruption records the holder and exact last checkpoint, workspace preserved.",
+      "If the interruption cannot be delivered the lease expires and the lost-lease sweeper closes the Attempt as LOST (event FACTORY_WORKER_LOST) without waiting for a claim.",
+      "A replacement Attempt is dispatched once by the system (actorType SYSTEM, restart-continuation event) inside the frozen Factory budget; a candidate is then verified by a fresh Verification Attempt.",
       "No push, no pull request, no publication permit for the interrupted Attempt.",
     ],
   },

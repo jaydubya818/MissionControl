@@ -66,6 +66,7 @@ import { openRouterModelRouteBinding } from "./openRouterModelRouteBinding.js";
 import { OpenRouterSandboxCredentialBroker } from "./sandboxCredentials.js";
 import { HarnessAdapterRegistry } from "./harnessAdapterRegistry.js";
 import { MissionPlanningWorker } from "./missionPlanningWorker.js";
+import { ValidatorHandoffDispatcher } from "./validatorHandoffDispatcher.js";
 import {
   ConvexGovernedInferenceLedger,
   GovernedInferenceGateway,
@@ -374,6 +375,15 @@ const factoryBootstrap = optionalExecutionConfiguration("FACTORY_BOOTSTRAP_INVAL
     undefined,
     tryAcquireFactoryWorkerSlot,
   );
+  // Starts the verification of a validator WorkOrder once a human has accepted its predecessor (never earlier, never
+  // on its own authority). Opt out with VALIDATOR_HANDOFF_DISPATCH=off.
+  const validatorHandoffDispatcher = new ValidatorHandoffDispatcher(
+    client,
+    !factoryConfigurationConflict && Boolean(FACTORY_WORKER_SCOPE)
+      && process.env.VALIDATOR_HANDOFF_DISPATCH?.trim().toLowerCase() !== "off",
+    FACTORY_WORKER_SCOPE,
+    () => factoryAttemptWorker.wake(),
+  );
   const factoryHostReporter = FACTORY_WORKER_SCOPE
     ? new FactoryHostReporter(client, {
         projectId: FACTORY_WORKER_SCOPE.projectId,
@@ -424,11 +434,12 @@ const factoryBootstrap = optionalExecutionConfiguration("FACTORY_BOOTSTRAP_INVAL
         onError: (error) => console.error("[orchestration] Factory host report failed:", error),
       })
     : null;
-  return { factoryHarnessRegistry, factoryAttemptWorker, missionPlanningWorker, factoryHostReporter, scope: FACTORY_WORKER_SCOPE };
+  return { factoryHarnessRegistry, factoryAttemptWorker, missionPlanningWorker, validatorHandoffDispatcher, factoryHostReporter, scope: FACTORY_WORKER_SCOPE };
 }, executionConfigurationErrors);
 const factoryHarnessRegistry = factoryBootstrap?.factoryHarnessRegistry ?? new HarnessAdapterRegistry([]);
 const factoryAttemptWorker = factoryBootstrap?.factoryAttemptWorker ?? new FactoryAttemptWorker(client, factoryHarnessRegistry, false);
 const missionPlanningWorker = factoryBootstrap?.missionPlanningWorker ?? new MissionPlanningWorker(client, factoryHarnessRegistry, false, undefined, undefined);
+const validatorHandoffDispatcher = factoryBootstrap?.validatorHandoffDispatcher ?? new ValidatorHandoffDispatcher(client, false, undefined);
 const factoryHostReporter = factoryBootstrap?.factoryHostReporter ?? null;
 const FACTORY_WORKER_SCOPE = factoryBootstrap?.scope;
 const coordinator = new CoordinatorLoop({ pollIntervalMs: TICK_INTERVAL_MS });
@@ -690,6 +701,7 @@ app.get("/health", (c) => {
     activeAgents: Array.from(activeAgents.keys()),
     factoryAttemptWorker: factoryAttemptWorker.status(),
     missionPlanningWorker: missionPlanningWorker.status(),
+    validatorHandoffDispatcher: validatorHandoffDispatcher.status(),
     codexFactoryWorker: CODEX_FACTORY_WORKER_ENABLED ? "enabled" : "disabled",
     shadowProviderOnly: SHADOW_PROVIDER_ONLY,
   });
@@ -747,6 +759,7 @@ app.get("/status", (c) => {
     accountingDelivery: accountingRuntime.status(),
     executionConfigurationErrors,
     missionPlanningWorker: missionPlanningWorker.status(),
+    validatorHandoffDispatcher: validatorHandoffDispatcher.status(),
   });
 });
 
@@ -759,6 +772,11 @@ app.post("/tick", async (c) => {
 app.post("/runs/factory-worker/tick", async (c) => {
   await factoryAttemptWorker.tick();
   return c.json({ success: true, status: factoryAttemptWorker.status() });
+});
+
+app.post("/runs/validator-handoff/tick", async (c) => {
+  const result = await validatorHandoffDispatcher.tick();
+  return c.json({ success: true, result, status: validatorHandoffDispatcher.status() });
 });
 
 app.post("/runs/planning-worker/tick", async (c) => {
@@ -797,6 +815,67 @@ app.post("/agents/stop", async (c) => {
 });
 
 // Authoritative work-order dispatch path for orchestration consumers
+// Starts the validator's own frozen verification against the exact, already human-accepted candidate of its
+// predecessor. Signed service command; it cannot accept, approve or publish.
+app.post("/workorders/:workOrderId/verify-candidate", async (c) => {
+  try {
+    const workOrderId = c.req.param("workOrderId");
+    const body = await c.req.json().catch(() => ({}));
+    if (!body.projectId || !body.repositoryId || !body.factoryDefinitionVersionId
+      || !body.predecessorWorkOrderId || !body.expectedCandidateSha || !body.reason) {
+      return c.json({ error: "projectId, repositoryId, factoryDefinitionVersionId, predecessorWorkOrderId, expectedCandidateSha and reason are required" }, 400);
+    }
+    const command = createSignedServiceCommand({
+      capability: "verification.adopt-candidate",
+      projectId: body.projectId,
+      repositoryId: body.repositoryId,
+      commandId: body.commandId,
+      payload: {
+        workOrderId,
+        factoryDefinitionVersionId: body.factoryDefinitionVersionId,
+        predecessorWorkOrderId: body.predecessorWorkOrderId,
+        expectedCandidateSha: body.expectedCandidateSha,
+        reason: body.reason,
+      },
+    });
+    const result = await client.action(ConvexActions.serviceCommands.verifyAcceptedCandidate as any, command);
+    factoryAttemptWorker.wake();
+    return c.json({ success: true, result });
+  } catch (error) {
+    return c.json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500);
+  }
+});
+
+// Files a revision for HUMAN approval (verificationContract/metadata only; never takes effect on its own).
+app.post("/workorders/:workOrderId/revisions", async (c) => {
+  try {
+    const workOrderId = c.req.param("workOrderId");
+    const body = await c.req.json().catch(() => ({}));
+    if (!body.projectId || !body.repositoryId || !body.factoryDefinitionVersionId
+      || !body.idempotencyKey || !body.patch || !body.changeSummary || !body.reason) {
+      return c.json({ error: "projectId, repositoryId, factoryDefinitionVersionId, idempotencyKey, patch, changeSummary and reason are required" }, 400);
+    }
+    const command = createSignedServiceCommand({
+      capability: "workorders.request-revision",
+      projectId: body.projectId,
+      repositoryId: body.repositoryId,
+      commandId: body.commandId,
+      payload: {
+        workOrderId,
+        factoryDefinitionVersionId: body.factoryDefinitionVersionId,
+        idempotencyKey: body.idempotencyKey,
+        patch: body.patch,
+        changeSummary: body.changeSummary,
+        reason: body.reason,
+      },
+    });
+    const result = await client.action(ConvexActions.serviceCommands.requestWorkOrderRevision as any, command);
+    return c.json({ success: true, result });
+  } catch (error) {
+    return c.json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500);
+  }
+});
+
 app.post("/workorders/:workOrderId/dispatch", async (c) => {
   try {
     const workOrderId = c.req.param("workOrderId");
@@ -831,6 +910,9 @@ app.post("/workorders/:workOrderId/dispatch", async (c) => {
       },
     });
     const result = await client.action(ConvexActions.serviceCommands.dispatchWorkOrder as any, command);
+    factoryAttemptWorker.wake();
+    missionPlanningWorker.wake();
+    validatorHandoffDispatcher.wake();
     if ((result as any)?.reason === "routing-exhausted") {
       return c.json(
         {
@@ -1546,62 +1628,10 @@ app.post("/workorders/:workOrderId/revisions", async (c) => {
   }
 });
 
-app.post("/workorder-revisions/:workOrderRevisionId/approve", async (c) => {
-  try {
-    const workOrderRevisionId = c.req.param("workOrderRevisionId");
-    const body = await c.req.json().catch(() => ({}));
-    const result = await client.mutation(ConvexMutations.workOrders.approveWorkOrderRevision as any, {
-      workOrderRevisionId,
-      approvedBy: body.approvedBy ?? "orchestration-server",
-    });
-    return c.json({ success: true, result });
-  } catch (err: any) {
-    return c.json({ error: safeClientError(err) }, 400);
-  }
-});
-
-app.post("/workorders/:workOrderId/reopen", async (c) => {
-  try {
-    const workOrderId = c.req.param("workOrderId");
-    const body = await c.req.json().catch(() => ({}));
-    const result = await client.mutation(ConvexMutations.workOrders.reopenWorkOrder as any, {
-      workOrderId,
-      idempotencyKey: body.idempotencyKey ?? `orch-reopen:${workOrderId}:${Date.now()}`,
-      reason: body.reason,
-      sourceIssueOrDefect: body.sourceIssueOrDefect,
-      requestedBy: body.requestedBy ?? "orchestration-server",
-      approvedBy: body.approvedBy ?? body.requestedBy ?? "orchestration-server",
-      reopenScope: body.reopenScope ?? "full-workorder",
-      acceptanceCriteriaImpacted: body.acceptanceCriteriaImpacted,
-      invalidatedReceiptIds: body.invalidatedReceiptIds,
-      invalidatedApprovalIds: body.invalidatedApprovalIds,
-      newRequiredActions: body.newRequiredActions,
-      metadata: body.metadata,
-    });
-    return c.json({ success: true, result });
-  } catch (err: any) {
-    return c.json({ error: safeClientError(err) }, 400);
-  }
-});
-
-app.post("/workorders/:workOrderId/supersede", async (c) => {
-  try {
-    const workOrderId = c.req.param("workOrderId");
-    const body = await c.req.json().catch(() => ({}));
-    const result = await client.mutation(ConvexMutations.workOrders.supersedeWorkOrder as any, {
-      workOrderId,
-      replacementWorkOrderId: body.replacementWorkOrderId,
-      idempotencyKey: body.idempotencyKey ?? `orch-supersede:${workOrderId}:${body.replacementWorkOrderId}`,
-      reason: body.reason,
-      actorType: body.actorType ?? "SYSTEM",
-      actorId: body.actorId ?? "orchestration-server",
-      metadata: body.metadata,
-    });
-    return c.json({ success: true, result });
-  } catch (err: any) {
-    return c.json({ error: safeClientError(err) }, 400);
-  }
-});
+// Human-only governance mutations (approveWorkOrderRevision, reopenWorkOrder, supersedeWorkOrder) are deliberately
+// NOT exposed here. This server holds a service identity, not a verified human operator session, and a caller-supplied
+// approvedBy/actorId string must never establish approval authority. Operators use the authenticated UI, which calls
+// Convex directly so the approver is resolved from the verified session. See docs/qualification/approval-lifecycle.md.
 
 app.post("/workorders/:workOrderId/governance/expire", async (c) => {
   try {
@@ -1840,6 +1870,7 @@ export async function startFactoryExecution(): Promise<boolean> {
       await factoryHostReporter.start();
       factoryAttemptWorker.start();
       missionPlanningWorker.start();
+      validatorHandoffDispatcher.start();
       factoryExecutionReadiness = "READY";
       return true;
     }
@@ -1904,7 +1935,7 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
     console.log("\n[orchestration] Shutting down...");
     if (tickTimer) clearTimeout(tickTimer);
     factoryHostReporter?.stop();
-    await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), accountingRuntime.stop()]);
+    await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), validatorHandoffDispatcher.stop(), accountingRuntime.stop()]);
     await Promise.all(factoryHarnessRegistry.registrations().map(({ adapter }) =>
       (adapter as { dispose?: () => Promise<void> }).dispose?.()));
     for (const [name] of activeAgents) {
@@ -1921,7 +1952,7 @@ export function startServer(options: { coordinatorEnabled?: boolean } = {}) {
     console.log("\n[orchestration] SIGTERM received, shutting down...");
     if (tickTimer) clearTimeout(tickTimer);
     factoryHostReporter?.stop();
-    await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), accountingRuntime.stop()]);
+    await Promise.all([factoryAttemptWorker.stop(), missionPlanningWorker.stop(), validatorHandoffDispatcher.stop(), accountingRuntime.stop()]);
     await Promise.all(factoryHarnessRegistry.registrations().map(({ adapter }) =>
       (adapter as { dispose?: () => Promise<void> }).dispose?.()));
     process.exit(0);

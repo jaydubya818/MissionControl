@@ -32,6 +32,18 @@ import {
 
 type RoutingCtx = QueryCtx | MutationCtx;
 
+/**
+ * Route qualification is recorded per workload class. A Factory version whose purpose is VERIFICATION runs
+ * verifier Attempts, so its route must be judged as VERIFICATION work (as dispatch preflight already does), not
+ * as the WorkOrder's SOFTWARE_CHANGE kind. Judging it by the WorkOrder kind made every VERIFICATION route
+ * unroutable for Mission VALIDATOR WorkOrders.
+ */
+export function executionRoutingWorkloadClass(purpose: string | undefined, workOrderKind: string | undefined) {
+  if (purpose === "VERIFICATION") return "VERIFICATION";
+  if (purpose === "INTELLIGENT_AUTOMATION") return "AUTOMATION";
+  return workOrderKind ?? "SOFTWARE_CHANGE";
+}
+
 export const DEFAULT_EXECUTION_ROUTING_POLICY = {
   mode: "ADVISORY" as const,
   evidenceWindowDays: 30,
@@ -320,6 +332,12 @@ export async function buildExecutionRoutingPreview(
     workflow: Doc<"workflows">;
     fallbackFactoryDefinitionVersionId?: Id<"factoryDefinitionVersions">;
     cutoffAt?: number;
+    /**
+     * Pre-presentation plan admission: `workOrder` is a virtual, not-yet-released WorkOrder, so there is no run or
+     * approval history to read and no observed-evidence scoring is needed. Eligibility facts are computed exactly as
+     * for a real WorkOrder.
+     */
+    admissionOnly?: boolean;
   },
 ) {
   const { workOrder, workflow } = input;
@@ -339,13 +357,17 @@ export async function buildExecutionRoutingPreview(
       .collect(),
     loadFactoryModelCatalogForProject(ctx, workOrder.projectId),
     loadActiveFactoryWorkerRuns(ctx),
-    ctx.db.query("workflowRuns")
-      .withIndex("by_work_order", (query) => query.eq("workOrderId", workOrder._id))
-      .collect(),
+    input.admissionOnly
+      ? Promise.resolve([] as Doc<"workflowRuns">[])
+      : ctx.db.query("workflowRuns")
+        .withIndex("by_work_order", (query) => query.eq("workOrderId", workOrder._id))
+        .collect(),
     workOrder.missionId ? ctx.db.get(workOrder.missionId) : Promise.resolve(null),
-    ctx.db.query("approvalDecisions")
-      .withIndex("by_work_order", (query) => query.eq("workOrderId", workOrder._id))
-      .collect(),
+    input.admissionOnly
+      ? Promise.resolve([] as Doc<"approvalDecisions">[])
+      : ctx.db.query("approvalDecisions")
+        .withIndex("by_work_order", (query) => query.eq("workOrderId", workOrder._id))
+        .collect(),
   ]);
   const config = activePolicy?.executionRouting ?? DEFAULT_EXECUTION_ROUTING_POLICY;
   const guardedAutoEnabled = resolveFlag(
@@ -353,12 +375,21 @@ export async function buildExecutionRoutingPreview(
     "execution-routing.guarded-auto",
     workOrder.projectId,
   ).enabled;
-  const evidenceBundle = await loadExecutionRoutingEvidenceBundle(
-    ctx,
-    workOrder.projectId,
-    cutoffAt,
-    config.evidenceWindowDays,
-  );
+  const evidenceBundle = input.admissionOnly
+    ? {
+        windowStartedAt: cutoffAt - config.evidenceWindowDays * 86_400_000,
+        cutoffAt,
+        attempts: [],
+        traces: [],
+        gates: [],
+        verifiedOutcomes: [],
+      } as Awaited<ReturnType<typeof loadExecutionRoutingEvidenceBundle>>
+    : await loadExecutionRoutingEvidenceBundle(
+      ctx,
+      workOrder.projectId,
+      cutoffAt,
+      config.evidenceWindowDays,
+    );
   const qualificationAdmission = Boolean(
     input.fallbackFactoryDefinitionVersionId
     && typeof (workOrder.metadata as Record<string, unknown> | undefined)?.qualification === "string"
@@ -512,7 +543,7 @@ export async function buildExecutionRoutingPreview(
         executionBackend: backend,
       })
       && modelRouteQualifiedFor(catalogModel, {
-        workloadClass: workOrder.kind ?? "SOFTWARE_CHANGE",
+        workloadClass: executionRoutingWorkloadClass(version.purpose, workOrder.kind),
         riskClass: workOrderRiskToExecutionTier(workOrder.riskLevel),
         repositoryId: String(workOrder.repositoryId),
       })

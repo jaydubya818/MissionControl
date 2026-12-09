@@ -1584,11 +1584,71 @@ async function createPendingApprovalForRevision(ctx: any, args: {
   return await ctx.db.get(approvalDecisionId);
 }
 
+/** Who authorized a revision to take effect. HUMAN_APPROVAL is an authenticated operator holding
+ * APPROVE_DELIVERY; POLICY is the NO_ACTION materiality rule (no approval is required or claimed). */
+type RevisionAuthority = "HUMAN_APPROVAL" | "POLICY";
+
+/**
+ * The CHANGE_REVIEW requirement a revision opens is "Approve revision N". When an authenticated human with
+ * APPROVE_DELIVERY approves that revision, that act IS the change review: record it as APPROVED by the same
+ * verified operator instead of opening a second pending decision for the same change. Distinct approval
+ * types (RISK_REVIEW, HUMAN_REVIEW, custom boundary approvals) are never satisfied this way.
+ */
+async function recordRevisionChangeReviewApproval(ctx: any, args: {
+  workOrder: any;
+  revision: any;
+  approver: string;
+  policy: any;
+}) {
+  const existing = (await listApprovalDecisionsForWorkOrder(ctx, args.workOrder._id)).find((approval: any) =>
+    approval.approvalType === "CHANGE_REVIEW"
+    && approval.workOrderRevisionNumber === args.revision.revisionNumber
+    && ["APPROVED", "CONDITIONAL"].includes(approval.status)
+    && approval.metadata?.revisionId === args.revision._id);
+  if (existing) return existing;
+
+  const now = Date.now();
+  const approvalDecisionId = await ctx.db.insert("approvalDecisions", {
+    tenantId: args.workOrder.tenantId,
+    projectId: args.workOrder.projectId,
+    workOrderId: args.workOrder._id,
+    approvalType: "CHANGE_REVIEW",
+    requestedAction: `Approve revision ${args.revision.revisionNumber}`,
+    riskLevel: args.workOrder.riskLevel,
+    requestedBy: args.revision.requestedBy,
+    status: "APPROVED",
+    decision: "APPROVE",
+    approver: args.approver,
+    reason: `Approved with revision ${args.revision.revisionNumber} by the authenticated operator`,
+    decidedAt: now,
+    workOrderRevisionNumber: args.revision.revisionNumber,
+    expiresAt: approvalExpiresAt(args.workOrder.riskLevel, args.policy, now),
+    createdAt: now,
+    metadata: { source: "revision-approval", revisionId: args.revision._id },
+  });
+  await logWorkOrderEvent(ctx, {
+    tenantId: args.workOrder.tenantId,
+    projectId: args.workOrder.projectId,
+    workOrderId: args.workOrder._id,
+    eventType: "APPROVAL_APPROVED",
+    actorType: "HUMAN",
+    actorId: args.approver,
+    summary: `Approval CHANGE_REVIEW approved with revision ${args.revision.revisionNumber}`,
+    metadata: { approvalDecisionId, revisionId: args.revision._id, source: "revision-approval" },
+  });
+  return await ctx.db.get(approvalDecisionId);
+}
+
 async function applyRevisionToWorkOrder(ctx: any, args: {
   workOrder: any;
   revision: any;
   approvedBy?: string;
+  /** Defaults to HUMAN_APPROVAL; only the NO_ACTION materiality path passes POLICY. */
+  authority?: RevisionAuthority;
+  /** A CHANGE_REVIEW decision that is itself being approved in this mutation and covers this revision. */
+  coveringChangeReviewId?: any;
 }) {
+  const authority: RevisionAuthority = args.authority ?? "HUMAN_APPROVAL";
   const workOrder = await ctx.db.get(args.workOrder._id);
   if (!workOrder) throw new Error("WorkOrder not found");
 
@@ -1714,6 +1774,23 @@ async function applyRevisionToWorkOrder(ctx: any, args: {
 
   if (args.revision.requiresReapproval) {
     for (const approvalType of args.revision.impactedApprovals) {
+      if (approvalType === "CHANGE_REVIEW" && authority === "HUMAN_APPROVAL" && args.approvedBy) {
+        if (args.coveringChangeReviewId) continue;
+        // An Automation's own requester cannot self-approve; leave that decision to a different approver.
+        if (!isAutomationSelfApproval({
+          automationDefinitionId: workOrder.metadata?.automationDefinitionId,
+          requestedBy: workOrder.requestedBy,
+          approver: args.approvedBy,
+        })) {
+          await recordRevisionChangeReviewApproval(ctx, {
+            workOrder: { ...workOrder, riskLevel: nextSnapshot.riskLevel },
+            revision: args.revision,
+            approver: args.approvedBy,
+            policy,
+          });
+          continue;
+        }
+      }
       await createPendingApprovalForRevision(ctx, {
         workOrder: { ...workOrder, riskLevel: nextSnapshot.riskLevel },
         approvalType,
@@ -1731,13 +1808,15 @@ async function applyRevisionToWorkOrder(ctx: any, args: {
     eventType: "REVISION_APPLIED",
     fromState: workOrder.state,
     toState: nextState,
-    actorType: "HUMAN",
-    actorId: args.approvedBy,
+    actorType: authority === "POLICY" ? "SYSTEM" : "HUMAN",
+    actorId: authority === "POLICY" ? "policy:no-action-materiality" : args.approvedBy,
     summary: `Applied revision ${args.revision.revisionNumber}`,
     metadata: {
       revisionId: args.revision._id,
       changedFields: args.revision.changedFields,
       materiality: args.revision.materiality,
+      authority,
+      requestedBy: args.revision.requestedBy,
     },
   });
 
@@ -4091,7 +4170,7 @@ export const readiness = query({
         hasActiveMutatingWorkOrder: siblings.some((item) => item._id !== workOrder._id && item.isMutating && ["DISPATCHED", "IN_PROGRESS"].includes(item.state)),
         predecessorHandoffValid: Boolean(blueprint) && predecessors.every(Boolean),
         budgetRemaining: mission.budgetUsd === undefined || mission.spentUsd < mission.budgetUsd,
-        correctiveIterationsRemaining: mission.correctiveIterations < mission.maxCorrectiveIterations,
+        correctiveIterationsRemaining: missionIterationAuthorized(mission.correctiveIterations, mission.maxCorrectiveIterations),
       });
       check("mission-controls", "Mission dependencies, budget and recovery", gate.ok,
         gate.ok ? "Current Mission dispatch controls pass." : `Mission dispatch blocked: ${gate.reason}.`);
@@ -5047,6 +5126,24 @@ export const decideApprovalDecision = mutation({
     }
 
     const status = decisionToStatus(args.decision);
+    // A CHANGE_REVIEW filed against a still-pending revision (metadata.revisionId) is that revision's change
+    // review: approving it approves and applies the revision in this same mutation. A decision opened by an
+    // already-applied revision (including those created before this lifecycle) has no pending revision and
+    // is decided exactly as before.
+    let coveredRevisionNumber: number | undefined;
+    if (approvalDecision.approvalType === "CHANGE_REVIEW" && ["APPROVED", "CONDITIONAL"].includes(status)
+      && approvalDecision.metadata?.revisionId) {
+      const coveredRevision: any = await ctx.db.get(approvalDecision.metadata.revisionId);
+      if (coveredRevision && coveredRevision.workOrderId === workOrder._id && coveredRevision.status === "PENDING_APPROVAL") {
+        await approveRevisionAsHuman(ctx, {
+          workOrder,
+          revision: coveredRevision,
+          approver: resolveRevisionApprover(deliveryAccess),
+          viaChangeReviewId: approvalDecision._id,
+        });
+        coveredRevisionNumber = coveredRevision.revisionNumber;
+      }
+    }
     await ctx.db.patch(args.approvalDecisionId, {
       status,
       decision: args.decision,
@@ -5054,6 +5151,7 @@ export const decideApprovalDecision = mutation({
       reason,
       conditions: args.conditions?.map((condition) => condition.trim()).filter(Boolean),
       decidedAt: Date.now(),
+      ...(coveredRevisionNumber ? { workOrderRevisionNumber: coveredRevisionNumber } : {}),
       metadata: { ...(approvalDecision.metadata ?? {}), ...(args.metadata ?? {}) },
     });
 
@@ -5703,8 +5801,10 @@ export const accept = mutation({
   },
 });
 
-export const requestWorkOrderRevision = mutation({
-  args: {
+const SERVICE_REVISION_PATCH_FIELDS = ["verificationContract", "changeBudget", "metadata"];
+
+const requestWorkOrderRevisionArgs = {
+
     workOrderId: v.id("workOrders"),
     idempotencyKey: v.string(),
     patch: revisionPatch,
@@ -5714,12 +5814,36 @@ export const requestWorkOrderRevision = mutation({
     impactedAcceptanceCriteria: v.optional(v.array(v.string())),
     impactedApprovalTypes: v.optional(v.array(v.string())),
     metadata: v.optional(v.any()),
-  },
-  handler: async (ctx, args) => {
+};
+
+export const requestWorkOrderRevision = mutation({
+  args: requestWorkOrderRevisionArgs,
+  handler: async (ctx, args) => requestWorkOrderRevisionHandler(ctx, args),
+});
+
+/** Signed `workorders.request-revision` service command. It can only FILE a revision for human approval
+ * (verificationContract/metadata, never auto-applied); approval stays with an authenticated human. */
+export const requestWorkOrderRevisionServiceInternal = internalMutation({
+  args: { ...requestWorkOrderRevisionArgs, serviceActorId: v.string() },
+  handler: async (ctx, { serviceActorId, ...args }) => requestWorkOrderRevisionHandler(ctx, args as any, serviceActorId),
+});
+
+export async function requestWorkOrderRevisionHandler(
+  ctx: MutationCtx,
+  args: { workOrderId: Id<"workOrders">; idempotencyKey: string; patch: any; changeSummary: string; reason: string;
+    requestedBy?: string; impactedAcceptanceCriteria?: string[]; impactedApprovalTypes?: string[]; metadata?: any },
+  serviceActorId?: string,
+) {
     const workOrder = await ctx.db.get(args.workOrderId);
     if (!workOrder) throw new Error("WorkOrder not found");
-    const deliveryAccess = await requireAuthorizedDeliveryScope(ctx, workOrder.projectId, COMPANY_PERMISSIONS.UPDATE_DELIVERY);
-    assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
+    if (serviceActorId) {
+      const disallowed = Object.keys(args.patch as object).filter((key) => !SERVICE_REVISION_PATCH_FIELDS.includes(key));
+      if (disallowed.length) throw new Error(`A service may only request revisions of ${SERVICE_REVISION_PATCH_FIELDS.join(", ")} (not ${disallowed.join(", ")}).`);
+    } else {
+      const deliveryAccess = await requireAuthorizedDeliveryScope(ctx, workOrder.projectId, COMPANY_PERMISSIONS.UPDATE_DELIVERY);
+      assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
+    }
+    const requestedBy = serviceActorId ?? args.requestedBy;
     const existing = await ctx.db
       .query("workOrderRevisions")
       .withIndex("by_idempotency", (q) => q.eq("idempotencyKey", args.idempotencyKey))
@@ -5746,6 +5870,17 @@ export const requestWorkOrderRevision = mutation({
     });
     if (impact.changedFields.length === 0) {
       throw new Error("Revision request must change at least one tracked field");
+    }
+    // Pre-approval gate: applying a revision validates its specification and throws, so an unappliable revision
+    // (for example an enforced verification contract without a change budget) used to reach the human queue and
+    // fail only when approved, costing a superseding revision. Refuse it at filing time instead.
+    const filedSpecification = validateWorkOrderSpecification(nextSnapshot);
+    if (!filedSpecification.valid) {
+      throw new Error(`WorkOrder revision specification is invalid and cannot be filed for approval (${filedSpecification.issues.join("; ")})`);
+    }
+    // A service may only ask. A revision that would apply without approval would let it approve itself.
+    if (serviceActorId && impact.materiality === "NO_ACTION") {
+      throw new Error("A service cannot file a revision that takes effect without human approval.");
     }
 
     const receipts = await listVerificationReceiptsForWorkOrder(ctx, workOrder._id);
@@ -5776,8 +5911,8 @@ export const requestWorkOrderRevision = mutation({
       changedFields: impact.changedFields,
       changeSummary: args.changeSummary,
       reason: args.reason,
-      requestedBy: args.requestedBy,
-      approvedBy: impact.materiality === "NO_ACTION" ? args.requestedBy : undefined,
+      requestedBy,
+      approvedBy: impact.materiality === "NO_ACTION" ? requestedBy : undefined,
       createdAt: Date.now(),
       effectiveAt: impact.materiality === "NO_ACTION" ? Date.now() : undefined,
       riskReassessment: impact.riskReassessment,
@@ -5799,8 +5934,8 @@ export const requestWorkOrderRevision = mutation({
       projectId: workOrder.projectId,
       workOrderId: workOrder._id,
       eventType: "REVISION_REQUESTED",
-      actorType: "HUMAN",
-      actorId: args.requestedBy,
+      actorType: serviceActorId ? "SYSTEM" : "HUMAN",
+      actorId: requestedBy,
       summary: `Revision ${revisionNumber} requested`,
       idempotencyKey: `${args.idempotencyKey}:event`,
       metadata: { revisionId, changedFields: impact.changedFields, materiality: impact.materiality },
@@ -5810,13 +5945,32 @@ export const requestWorkOrderRevision = mutation({
       await applyRevisionToWorkOrder(ctx, {
         workOrder,
         revision: await ctx.db.get(revisionId),
-        approvedBy: args.requestedBy,
+        approvedBy: requestedBy,
+        authority: "POLICY",
       });
     }
 
     return { revision: await ctx.db.get(revisionId), created: true };
-  },
-});
+}
+
+/**
+ * The approver of a revision is the authenticated operator, never a client-supplied string. When team
+ * authorization is enforced, the identity comes from the verified membership and a caller-supplied
+ * `approvedBy` is ignored; if the membership carries no operator identity the approval fails closed
+ * instead of being recorded as an anonymous "operator". Only when authorization is not enforced for the
+ * deployment (local/demo) is the supplied value used.
+ */
+export function resolveRevisionApprover(
+  access: { membership: { operatorId?: unknown; mode?: string } } | null,
+  supplied?: string,
+): string {
+  if (!access) return supplied?.trim() || "operator";
+  if (access.membership.mode === "DEMO") return "demo:company-administrator";
+  if (!access.membership.operatorId) {
+    throw new Error("The approver identity could not be resolved from the authenticated session; the approval was not recorded.");
+  }
+  return String(access.membership.operatorId);
+}
 
 export const approveWorkOrderRevision = mutation({
   args: {
@@ -5826,34 +5980,55 @@ export const approveWorkOrderRevision = mutation({
   handler: async (ctx, args) => {
     const revision = await ctx.db.get(args.workOrderRevisionId);
     if (!revision) throw new Error("WorkOrderRevision not found");
+    const workOrder = await ctx.db.get(revision.workOrderId);
+    if (!workOrder) throw new Error("WorkOrder not found");
+    const deliveryAccess = await requireAuthorizedDeliveryScope(ctx, workOrder.projectId, COMPANY_PERMISSIONS.APPROVE_DELIVERY);
+    assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
+    const approver = resolveRevisionApprover(deliveryAccess, args.approvedBy);
+    // Idempotent: approving an already-applied revision again records nothing and changes nothing.
+    if (revision.status === "APPLIED") return { revision, workOrder, alreadyApplied: true };
     if (revision.status !== "PENDING_APPROVAL") {
       throw new Error(`WorkOrderRevision cannot be approved from ${revision.status}`);
     }
-    const workOrder = await ctx.db.get(revision.workOrderId);
-    if (!workOrder) throw new Error("WorkOrder not found");
-    const revisions = await listRevisionsForWorkOrder(ctx, workOrder._id);
-    const newestPendingRevision = revisions.find((candidate: any) => candidate.status === "PENDING_APPROVAL");
-    if (newestPendingRevision?._id !== revision._id) {
-      throw new Error("Only the latest pending WorkOrderRevision can be approved");
-    }
-    const deliveryAccess = await requireAuthorizedDeliveryScope(ctx, workOrder.projectId, COMPANY_PERMISSIONS.APPROVE_DELIVERY);
-    assertAuthorizedDeliveryRecord(deliveryAccess, workOrder);
-
-    await logWorkOrderEvent(ctx, {
-      tenantId: workOrder.tenantId,
-      projectId: workOrder.projectId,
-      workOrderId: workOrder._id,
-      eventType: "REVISION_APPROVED",
-      actorType: "HUMAN",
-      actorId: args.approvedBy,
-      summary: `Revision ${revision.revisionNumber} approved`,
-      metadata: { revisionId: revision._id },
-    });
-
-    const updatedWorkOrder = await applyRevisionToWorkOrder(ctx, { workOrder, revision, approvedBy: args.approvedBy });
+    const updatedWorkOrder = await approveRevisionAsHuman(ctx, { workOrder, revision, approver });
     return { revision: await ctx.db.get(revision._id), workOrder: updatedWorkOrder };
   },
 });
+
+/**
+ * One human approval of a revision: record REVISION_APPROVED, apply the revision, and (inside the apply) record
+ * the CHANGE_REVIEW it covers as APPROVED by the same verified operator. `viaChangeReviewId` is set when the
+ * approval arrives as the decision of a CHANGE_REVIEW instead of through approveWorkOrderRevision.
+ */
+async function approveRevisionAsHuman(ctx: any, args: {
+  workOrder: any;
+  revision: any;
+  approver: string;
+  viaChangeReviewId?: any;
+}) {
+  const revisions = await listRevisionsForWorkOrder(ctx, args.workOrder._id);
+  const newestPendingRevision = revisions.find((candidate: any) => candidate.status === "PENDING_APPROVAL");
+  if (newestPendingRevision?._id !== args.revision._id) {
+    throw new Error("Only the latest pending WorkOrderRevision can be approved");
+  }
+  await logWorkOrderEvent(ctx, {
+    tenantId: args.workOrder.tenantId,
+    projectId: args.workOrder.projectId,
+    workOrderId: args.workOrder._id,
+    eventType: "REVISION_APPROVED",
+    actorType: "HUMAN",
+    actorId: args.approver,
+    summary: `Revision ${args.revision.revisionNumber} approved`,
+    metadata: { revisionId: args.revision._id, approvalDecisionId: args.viaChangeReviewId },
+  });
+  return await applyRevisionToWorkOrder(ctx, {
+    workOrder: args.workOrder,
+    revision: args.revision,
+    approvedBy: args.approver,
+    authority: "HUMAN_APPROVAL",
+    coveringChangeReviewId: args.viaChangeReviewId,
+  });
+}
 
 export const reopenWorkOrder = mutation({
   args: {

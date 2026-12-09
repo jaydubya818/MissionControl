@@ -161,6 +161,23 @@ function findCycle(blueprints: MissionPlanBlueprintInput[]): string[] | null {
   return null;
 }
 
+/**
+ * The independent verifier a VALIDATOR runs is the one the plan already
+ * approved for the WorkOrder(s) it depends on, so it is derived, never
+ * re-invented per plan.
+ */
+export function validatorVerificationSource(
+  blueprint: Pick<MissionPlanBlueprintInput, "dependsOnBlueprintIds">,
+  allBlueprints: MissionPlanBlueprintInput[],
+): MissionPlanIndependentVerification | undefined {
+  for (const dependencyId of blueprint.dependsOnBlueprintIds) {
+    const dependency = allBlueprints.find((candidate) => candidate.id === dependencyId);
+    const verification = dependency?.isMutating ? dependency.implementationPolicy?.independentVerification : undefined;
+    if (verification) return verification;
+  }
+  return undefined;
+}
+
 export function validateMissionPlan(input: MissionPlanInput): MissionPlanValidationError[] {
   const errors: MissionPlanValidationError[] = [];
   const push = (error: MissionPlanValidationError | null) => {
@@ -244,6 +261,12 @@ export function validateMissionPlan(input: MissionPlanInput): MissionPlanValidat
     }
     if (blueprint.role === "VALIDATOR" && blueprint.isMutating) {
       errors.push({ code: "validator-must-be-read-only", message: "Validator WorkOrders must be read-only.", path: `blueprints.${blueprint.id}.isMutating`, ...identity });
+    }
+    if (blueprint.role === "VALIDATOR" && !validatorVerificationSource(blueprint, input.workOrderBlueprints)) {
+      errors.push({ code: "validator-verification-source-required", message: "Validator WorkOrders must depend on a mutating WorkOrder with an approved independent verifier so a frozen verification contract can be compiled.", path: `blueprints.${blueprint.id}.dependsOnBlueprintIds`, ...identity });
+    }
+    if (blueprint.role === "VALIDATOR" && blueprint.estimatedCostUsd === undefined) {
+      errors.push({ code: "validator-cost-estimate-required", message: "Validator WorkOrders require an execution cost estimate for route admission and budget enforcement.", path: `blueprints.${blueprint.id}.estimatedCostUsd`, ...identity });
     }
     if (blueprint.role === "VALIDATOR" && blueprint.dependsOnBlueprintIds.length === 0) {
       errors.push({ code: "validator-dependency-required", message: "Validator WorkOrders must depend on an earlier WorkOrder handoff.", path: `blueprints.${blueprint.id}.dependsOnBlueprintIds`, ...identity });

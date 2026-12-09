@@ -71,13 +71,13 @@ export async function requireSofieApplicationAuthority(ctx: MutationCtx, args: {
       ownerId:proposal.ownerId,intentKey:proposal.intentKey,proposal:proposal.proposal}))) return denied();
   if (request.operation === 'enterprise.submit' && (!proposal || proposal.authorizedAt === undefined
     || proposal.authorizedDigest !== proposal.digest || request.proposalDigest !== proposal.digest)) return denied();
-  const missionId = request.operation === 'enterprise.result' ? request.missionId : proposal?.missionId;
+  const missionId = request.operation === 'enterprise.result' || request.operation === 'enterprise.artifact' ? request.missionId : proposal?.missionId;
   if (missionId) {
     const mission = await ctx.db.get(missionId as Id<'missions'>);
     if (!mission || mission.ownerOperatorId !== connection.ownerId || mission.tenantId !== connection.tenantId || mission.projectId !== project._id) return denied();
   }
   if (request.operation === 'enterprise.read' && missionId !== request.missionId) return denied();
-  if (request.operation === 'enterprise.result' && connection.resultScope?.missionId !== missionId) return denied();
+  if ((request.operation === 'enterprise.result' || request.operation === 'enterprise.artifact') && connection.resultScope?.missionId !== missionId) return denied();
   return { connection, request, proposal, missionId, envelope: args.envelope };
 }
 export type SofieApplicationAuthority = Awaited<ReturnType<typeof requireSofieApplicationAuthority>>;
