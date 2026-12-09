@@ -148,18 +148,32 @@ For `GOVERNED_INFERENCE_RECEIPTED` items the isolated-only fields (`provider`, `
 `proofDigest`, `verifierSettlementDigest`) are `null`; `factoryVersion` is the Attempt's `factoryConfigurationDigest`.
 A WorkOrder is `GOVERNED_INFERENCE_RECEIPTED` only when ALL hold; any miss adds a reason and the Result is `NOT_AVAILABLE`:
 
-1. The project has no `enterpriseAccountingMode` (the isolated-deterministic paid-authority fence is untouched).
+1. The project has no `enterpriseAccountingMode` (the isolated-deterministic paid-authority fence is untouched; a fenced
+   project keeps reporting `SETTLEMENT_REQUIRED`).
 2. The source Attempt has no enterprise reservation, carries a `work-order-cost-authorization/v1` authorization, and every
-   inference reservation for it is terminal with no `PERSISTED`/`CLAIMED`/`AMBIGUOUS` intent.
-3. Every intent has exactly one receipt with known delivery, `costCompleteness COMPLETE`, a non-`UNKNOWN` cost, `ESTIMATED`
-   costs reconciled by a `COMPLETE` provider reconciliation; total cost <= reservation ceiling and <= authorization hard limit.
-4. The verifier Attempt is a distinct `VERIFICATION` Attempt on the exact WorkOrder revision with provably zero spend and no
-   inference reservations, and the existing independent-verification gate returns eligible/current/`SUCCESS`.
-5. Exact-candidate evidence: gate candidate == verification receipt candidate == `factoryContinuation.candidateRevision` when present.
-6. The source Attempt was claimed by a worker (`lease.workerId` or `executionClaimedBy` present).
+   governed inference reservation for it is closed to further calls (`EXHAUSTED`/`EXPIRED`/`CANCELLED`, or `ACTIVE` with both
+   `deadlineAt` and `leaseExpiresAt` already past). A stored `actualCost` label or a terminal run status never counts.
+3. No intent is `PERSISTED`/`CLAIMED`/`AMBIGUOUS`; every `RECEIPTED` intent has exactly one receipt with known delivery and
+   status, `costCompleteness COMPLETE`, a non-`UNKNOWN` cost class, a non-negative integer microusd cost and no violation codes;
+   `ESTIMATED` costs are replaced by a `COMPLETE` provider reconciliation (no reconciliation: not settled). At least one
+   receipted provider call must exist (no activity cannot be proven to be zero spend through this basis).
+4. Total cost <= min(sum of reservation ceilings, authorization hard limit), receipts <= sum of reservation call limits, and
+   the run's own recorded spend <= the hard limit. All rows are tenant/project scoped and bound to the WorkOrder's reservations.
+5. The verifier Attempt is a distinct `VERIFICATION` Attempt on the exact WorkOrder revision, and either spent nothing with no
+   governed inference rows at all (`verifierAccounting: 'ZERO_SPEND_NO_INFERENCE'`) or has its own settled ledger by rules 2-4.
+   The existing independent-verification gate (`getCurrentVerificationRoutingOutcome`) must return eligible/current/`SUCCESS`.
+6. Exact candidate: gate candidate == verification receipt candidate == `factoryContinuation.candidateRevision` when present.
+7. The source Attempt was claimed by a worker (`executionClaimedBy`, `lease.workerId` or `checkpointLease.workerId`).
 
-New reason codes (additive): `ACCOUNTING_SETTLEMENT_REQUIRED: <workOrderId>: <code>`, `PUBLICATION_CANDIDATE_MISMATCH`,
-`WORKER_ATTRIBUTION_REQUIRED`. `SETTLEMENT_REQUIRED` and all v1 reasons are unchanged.
+`accounting.verifierAccounting` is added for accounted items. Reason codes added (all additive; each is prefixed by the code
+and, where per-WorkOrder, suffixed `: <workOrderId>`):
+- `ACCOUNTING_SETTLEMENT_REQUIRED: <workOrderId>: <code>` with `<code>` one of `COST_AUTHORIZATION_MISSING`,
+  `NO_ACCOUNTED_PROVIDER_ACTIVITY`, `ACCOUNTING_SCOPE_MISMATCH`, `RESERVATION_STILL_OPEN`, `OPEN_PROVIDER_EXPOSURE`,
+  `RECEIPT_COVERAGE_INCOMPLETE`, `RECEIPT_COST_UNKNOWN`, `RECEIPT_VIOLATION`, `COST_RECONCILIATION_REQUIRED`,
+  `SPEND_EXCEEDS_AUTHORITY`, `VERIFIER_ACCOUNTING_UNSETTLED`
+- `PUBLICATION_CANDIDATE_MISMATCH: <workOrderId>`, `WORKER_ATTRIBUTION_REQUIRED: <workOrderId>`
+
+`SETTLEMENT_REQUIRED` and all v1 reasons are unchanged.
 
 ## 4. `enterprise.artifact` (new, G5)
 
