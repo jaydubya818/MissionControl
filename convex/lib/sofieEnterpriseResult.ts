@@ -89,7 +89,7 @@ export async function projectEnterpriseResult(ctx: MutationCtx, connection: Doc<
         reasons.push('PUBLICATION_CANDIDATE_MISMATCH: '+wo._id); continue;
       }
       const outcome = await evaluateAccountedSettlement({ db: missionAuthorityDatabase(ctx), source, verifier, tenantId: connection.tenantId as string, projectId: connection.projectId as string, now });
-      if (!outcome.ok) { reasons.push('ACCOUNTING_SETTLEMENT_REQUIRED: '+wo._id+': '+outcome.code); continue; }
+      if ('code' in outcome) { reasons.push('ACCOUNTING_SETTLEMENT_REQUIRED: '+wo._id+': '+outcome.code); continue; }
       accounted = outcome.accounting;
     } else if (reservation.ownerId !== connection.ownerId || !source.enterpriseSettlement
       || scopeAttemptExposures([source,verifier]).some(v=>v!==0)) { reasons.push('SETTLEMENT_REQUIRED'); continue; }
@@ -105,7 +105,7 @@ export async function projectEnterpriseResult(ctx: MutationCtx, connection: Doc<
     for (const e of evidence) {
       const custodyExpiry = e?.metadata?.nativeCandidateObservation?.expiresAt ?? e?.metadata?.custodyObservation?.expiresAt;
       if (typeof custodyExpiry === 'number') freshUntil = Math.min(freshUntil,custodyExpiry);
-      if (reservation?.provider === 'local-docker' && e?.metadata?.resultDigest !== source.enterpriseSettlement.proofDigest) return denied();
+      if (reservation?.provider === 'local-docker' && e?.metadata?.resultDigest !== source.enterpriseSettlement?.proofDigest) return denied();
     }
     if (receipt.validUntil) freshUntil = Math.min(freshUntil,receipt.validUntil);
     let producerInvocationId = source.executorInvocationId ?? null;
@@ -114,7 +114,7 @@ export async function projectEnterpriseResult(ctx: MutationCtx, connection: Doc<
       const bundle = retained?.metadata?.authenticatedResponse?.envelope?.payload?.result;
       if (typeof bundle?.encoded !== 'string' || bundle.encoded.length > 256000) return denied();
       const bytes = Uint8Array.from(atob(bundle.encoded), c=>c.charCodeAt(0));
-      if ('sha256:'+sha256Hex(bytes) !== source.enterpriseSettlement.proofDigest) return denied();
+      if ('sha256:'+sha256Hex(bytes) !== source.enterpriseSettlement?.proofDigest) return denied();
       const signed = JSON.parse(new TextDecoder().decode(bytes));
       if (signed.execution?.factoryVersion !== reservation.factoryVersion || signed.localExecution?.ownerScope !== connection.ownerId
         || signed.candidate?.commit !== gate.candidateRevision || signed.localExecution.verifierAllocation !== verifier.executorInvocationId
@@ -147,11 +147,11 @@ export async function projectEnterpriseResult(ctx: MutationCtx, connection: Doc<
       qualityContractDigest:wo.qualityContractDigest, verificationContractDigest:wo.verificationContractDigest,
       verificationRunId:gate.verificationRunId, verificationReceiptId:receipt._id, verificationPlanDigest:gate.verificationPlanDigest,
       evidenceSetDigest:gate.evidenceSetDigest, evidenceIds:evidence.map(e=>e!._id),
-      reservationDigest:reservation?.digest ?? null, settlementDigest:accounted ? accounted.settlementDigest : source.enterpriseSettlement.digest,
+      reservationDigest:reservation?.digest ?? null, settlementDigest:accounted ? accounted.settlementDigest : source.enterpriseSettlement!.digest,
       proofDigest:source.enterpriseSettlement?.proofDigest ?? null,
       verifierSettlementDigest, handoffId:handoff._id,
       artifactIds:handoff.artifactIds, gate:'PASS', independentlyVerified:true,
-      accounting: accounted ?? { basis:'DETERMINISTIC_ENGINEERING_ZERO_CHARGE', settlementDigest:source.enterpriseSettlement.digest, totalCostMicrousd:0,
+      accounting: accounted ?? { basis:'DETERMINISTIC_ENGINEERING_ZERO_CHARGE', settlementDigest:source.enterpriseSettlement!.digest, totalCostMicrousd:0,
         authorizedCeilingMicrousd:reservation.ceilingMicrousd ?? null, reservationIds:[], receiptIds:[], reconciliationIds:[], providerCalls:0 },
       publication: { state: continuation?.status ?? 'NOT_PUBLISHED', candidateRevision: continuation?.candidateRevision ?? null, publishedAt: continuation?.publishedAt ?? null,
         publicationValidUntil: continuation?.publicationValidUntil ?? null },
