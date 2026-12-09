@@ -1,0 +1,40 @@
+# Always-on Mission Control worker (roadmap Phase 5). Spec: docs/operations/cloud-worker-deployment.md
+# No secrets here. Secrets are mounted files (docker secrets or a root-owned directory) referenced by <NAME>_FILE.
+# Outbound-only: no ports are published; the server binds loopback and the health check runs inside the container.
+# Usage (any Linux host with Docker, or a cloud VM you provision separately):
+#   docker build -f apps/orchestration-server/Dockerfile -t mc-orchestration:cloud-worker .
+#   MC_WORKER_ID=cloud-worker-1 MC_SECRETS_DIR=/etc/mission-control/secrets docker compose -f infra/cloud-worker/docker-compose.cloud-worker.yml up -d
+name: mc-cloud-worker
+services:
+  worker:
+    image: ${MC_WORKER_IMAGE:-mc-orchestration:cloud-worker}
+    entrypoint: ["/usr/local/bin/mc-cloud-worker-entrypoint"]
+    # Stable hostname and explicit identity: the control plane keys the worker on CODEX_WORKER_HOST_ID, and a
+    # container's default hostname changes on every re-create. Preflight rejects a random-looking identity.
+    hostname: ${MC_WORKER_ID:?set MC_WORKER_ID to a stable worker name}
+    restart: unless-stopped            # survives host reboots (Docker daemon enabled at boot) and process crashes
+    stop_grace_period: 90s             # SIGTERM -> server stops pollers, host reporter, accounting runtime, then exits
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "node"
+    environment:
+      CONVEX_URL: ${MC_CONVEX_URL:?set MC_CONVEX_URL to the control-plane deployment URL}
+      CODEX_WORKER_HOST_ID: ${MC_WORKER_ID}
+      MISSION_CONTROL_SERVICE_ID: ${MC_SERVICE_ID:?set MC_SERVICE_ID to the registered worker service identity}
+      MISSION_CONTROL_ACCOUNTING_JOURNAL_DIR: /var/lib/mc-worker/journal
+      ORCHESTRATION_HOST: 127.0.0.1
+      MISSION_CONTROL_SERVICE_COMMAND_SECRET_FILE: /run/secrets/mc_service_command_secret
+      ORCHESTRATION_API_TOKEN_FILE: /run/secrets/mc_orchestration_api_token
+    volumes:
+      - worker-state:/var/lib/mc-worker       # accounting journal: must outlive the container
+      - ${MC_SECRETS_DIR:?set MC_SECRETS_DIR}:/run/secrets:ro
+    healthcheck:                             # image HEALTHCHECK also exists; compose makes the policy explicit
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4100/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+volumes:
+  worker-state: {}

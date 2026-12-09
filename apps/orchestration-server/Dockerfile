@@ -6,7 +6,12 @@ WORKDIR /app
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json tsconfig.base.json ./
 COPY apps/orchestration-server ./apps/orchestration-server
+# Other workspace manifests must exist for `pnpm install --frozen-lockfile`; the lockfile covers every importer.
+COPY apps/mission-control-ui/package.json ./apps/mission-control-ui/package.json
+COPY apps/workflow-executor/package.json ./apps/workflow-executor/package.json
 COPY packages ./packages
+# @fdlc/fab is a file: dependency on a vendored tarball.
+COPY vendor ./vendor
 COPY agents ./agents
 COPY contracts ./contracts
 COPY convex ./convex
@@ -27,6 +32,10 @@ COPY --from=build --chown=node:node /app/apps/orchestration-server ./apps/orches
 COPY --from=build --chown=node:node /app/packages ./packages
 COPY --from=build --chown=node:node /app/agents ./agents
 COPY --from=build --chown=node:node /app/contracts ./contracts
+COPY --chown=node:node infra/cloud-worker/entrypoint.sh /usr/local/bin/mc-cloud-worker-entrypoint
+
+# Persistent worker state (accounting journal). A named volume mounted here inherits this ownership on first use.
+RUN mkdir -p /var/lib/mc-worker/journal && chown -R node:node /var/lib/mc-worker
 
 USER node
 EXPOSE 4100

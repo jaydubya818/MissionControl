@@ -1,4 +1,4 @@
-import { IdlePollGate, idleMaxMs } from "./idlePollGate";
+import { IdlePollGate, idleMaxMs } from "./idlePollGate.js";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ConvexHttpClient } from "convex/browser";
