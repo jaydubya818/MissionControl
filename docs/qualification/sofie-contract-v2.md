@@ -1,0 +1,208 @@
+# Sofie enterprise contract v2 (additive over v1)
+
+Branch `claude/sofie-backend-gaps`, base `integration/qualification-20261207` (`015fe1d`). This is the single contract the
+MyEve client must implement for gaps G1-G5 of `docs/qualification/myeve-sofie-integration-status.md`. Everything below is
+**additive**: every v1 field keeps its name, type and meaning. Do not introduce a competing shape.
+
+Status: contract published before the implementation is complete. Per-item implementation status is in the PR description;
+this file is updated in the same branch if a shape below changes.
+
+## 1. Transport and function names (unchanged)
+
+- Public function: `sofieEnterprise:command` (Convex action). Args are exactly `{ envelope, payloadJson }` as in v1.
+- Internal function: `sofieEnterprise:apply` (mutation, not callable by the application).
+- The capability in the signed envelope equals `request.operation`. New operation: `enterprise.artifact`.
+- `payloadJson` limit stays 16000 characters. Request objects are strict: exact key set, no extras.
+- Response wrapper is unchanged: `{ schema:'sofie-enterprise-response/v1', applicationId, connectionId, projectId, ownerId, observedAt, responseDigest, response }`.
+  `responseDigest = enterpriseDigest(response)`.
+- `enterprise.result` and `enterprise.artifact` responses additionally carry
+  `authentication: { commandId, requestDigest, expiresAt, signature }` (HMAC-SHA256 with the connection secret over
+  `enterpriseDigest({...wrapper, authentication-without-signature})`), exactly as `enterprise.result` does in v1.
+  `enterprise.read` and `enterprise.inspect` stay unsigned.
+- `executionAuthority: 'NONE'` is present on every response. No operation grants execution, spending, verification,
+  acceptance or publication authority.
+- `connect` (owner session) adds `'enterprise.artifact'` to the returned `capabilities` when the connection is Result-scoped.
+
+## 2. `enterprise.read` (extended)
+
+Request unchanged: `{ operation:'enterprise.read', connectionId, proposalId, missionId, expectedPlanDigest: sha256|null }`.
+
+`response` keeps every v1 field (`mission`, `plan`, `plans`, `workOrders`, `blockers`, `needsYou`, `resultProof`, `truncated`,
+`executionAuthority`, `explanation`) and adds:
+
+### 2.1 WorkOrder additions (each `workOrders[i]`)
+
+| Field | Type | Source |
+| --- | --- | --- |
+| `blueprintId` | `string \| null` | `workOrders.metadata.missionBlueprintId` |
+| `dependsOnWorkOrderIds` | `string[]` | current Plan blueprint `dependsOnBlueprintIds` resolved to WorkOrder ids; sorted |
+| `dependsOnUnresolvedBlueprintIds` | `string[]` | dependencies with no WorkOrder yet (not inferred); sorted |
+| `assignment` | `{ assignedAgent: string\|null, assignedSquad: string\|null, ownerMemberId: string\|null }` | `workOrders.assignedAgent/assignedSquad/ownerMemberId` |
+
+`state` stays the `workOrders.state` value verbatim (`DRAFT READY DISPATCHED IN_PROGRESS BLOCKED AWAITING_APPROVAL
+AWAITING_VERIFICATION REOPENED DONE CANCELED SUPERSEDED`).
+
+### 2.2 `attempts` (new, G2) and `attemptsTruncated: boolean`
+
+Authoritative `workflowRuns` rows for the Mission (index `by_mission`; scoped by tenant, project and Mission; at most 200,
+`attemptsTruncated` true when more exist). A scope mismatch fails the whole read with `ENTERPRISE_ACCESS_DENIED`. Nothing is
+inferred: absent source fields are `null`; there is no progress percentage.
+
+```
+Attempt = {
+  id: string,                    // workflowRuns._id, canonical Attempt id
+  runId: string,                 // short display id
+  workOrderId: string | null,
+  workOrderRevisionId: string | null,
+  purpose: 'IMPLEMENTATION' | 'VERIFICATION' | 'AUTOMATION' | null,
+  status: 'PENDING'|'RUNNING'|'COMPLETED'|'FAILED'|'PAUSED'|'CANCELED',   // verbatim
+  executionPhase: 'CLAIMED'|'PREPARING'|'EXECUTING'|'VALIDATING'|'AWAITING_HUMAN_REVIEW'|'AWAITING_VERIFICATION'|'PUBLISHING'|'TERMINAL' | null,
+  executionEnvironment: 'LOCAL'|'CLOUD'|'REMOTE'|'POLICY_SELECTED' | null,
+  worker: { workerId, workerSessionId, workerGeneration, claimedBy, hostId, sandboxAllocationId },   // each string|number|null
+  timestamps: { startedAt, claimedAt, heartbeatAt, leaseExpiresAt, completedAt, runtimeReconciledAt },  // number|null
+  failure: null | { class: 'RETRYABLE_INFRA'|'RETRYABLE_EXECUTION'|'NON_RETRYABLE_RESULT'|'UNKNOWN'|null,
+                    code: string|null, stage: string|null, retryable: boolean|null, reason: string|null },
+  recovery: {
+    disposition: 'RETRYABLE'|'LOST'|'INTERRUPTED'|'CANCELLED'|'FAILED'|'RECOVERABLE' | null,   // runtimeDisposition verbatim
+    reason: string|null, staleRecoveryCount: number|null, attemptNumber: number|null,
+    retryOfClaimId: string|null, retryReason: string|null,
+    quarantine: null | { code: string, reason: string, quarantinedAt: number },
+    retryDecision: null | { allowed: boolean, sourceAttemptId: string|null, replacementAttemptId: string|null }
+  },
+  continuation: null | { status: 'AWAITING_HUMAN_REVIEW'|'READY_TO_PUBLISH'|'PUBLICATION_AUTHORIZED'|'PUBLISHED'|'CLOSED',
+                         candidateRevision: string, sourceRevision: string, verificationReceiptId: string,
+                         publishedAt: number|null, publicationValidUntil: number|null },
+  verification: {
+    sourceAttemptId: string | null,     // set on VERIFICATION attempts (verificationAttemptBinding.sourceAttemptId)
+    evidenceState: 'PASSING'|'FAILING'|'STALE'|'MISSING'|'UNKNOWN' | null,
+    receipts: { id: string, status: string, verdict: string|null, candidateRevision: string|null,
+                validUntil: number|null, invalidatedAt: number|null }[]   // verificationReceipts whose workflowRunId or verificationAttemptId is this Attempt; max 20
+  },
+  candidate: { headSha: string|null, treeSha: string|null, executionBaseSha: string|null },
+  artifactIds: string[]                // runArtifacts of this Attempt; max 50, sorted
+}
+```
+
+### 2.3 `decisions` (new, G4) - structured governance decisions
+
+`needsYou` (string|null) and `blockers` are kept unchanged for backward compatibility. `decisions` is a new array (max 100,
+sorted by `kind` priority then `decisionId`). Every record:
+
+```
+Decision = {
+  schema: 'sofie-decision/v1',
+  decisionId: string,            // enterpriseDigest({missionId, kind, code, subject}); stable across reads while the situation is unchanged
+  kind: 'ROUTINE_EXECUTION' | 'BLOCKED_EXECUTION' | 'MANDATORY_HUMAN_DECISION' | 'FINAL_ACCEPTANCE' | 'PUBLICATION_APPROVAL',
+  status: 'OPEN' | 'INFORMATIONAL',        // INFORMATIONAL only for ROUTINE_EXECUTION
+  actionable: boolean,                      // true iff a human must act (every kind except ROUTINE_EXECUTION)
+  requiredFrom: 'OWNER' | 'OPERATOR' | 'NONE',
+  subject: { type: 'MISSION'|'PLAN'|'WORK_ORDER'|'ATTEMPT', id: string },
+  code: string,                             // machine reason, table below
+  summary: string,                          // human text, derived from the same records as the code
+  binding: { planDigest: string|null, workOrderRevisionId: string|null, candidateRevision: string|null },
+  responseChannel: 'MISSION_CONTROL',       // Sofie cannot decide; the owner decides in Mission Control
+  expiresAt: number | null,                 // only when an authoritative record carries one (publication validity)
+  observedAt: number
+}
+```
+
+| kind | code | derived from |
+| --- | --- | --- |
+| `ROUTINE_EXECUTION` | `PLANNING_IN_PROGRESS` | Mission `PLANNING` with no Plan awaiting approval |
+| `ROUTINE_EXECUTION` | `EXECUTION_IN_PROGRESS` | WorkOrder `READY`/`DISPATCHED`/`IN_PROGRESS`/`AWAITING_VERIFICATION`/`REOPENED` |
+| `BLOCKED_EXECUTION` | `WORK_ORDER_BLOCKED` | WorkOrder `BLOCKED` or `blockingIssue` set |
+| `BLOCKED_EXECUTION` | `MISSION_BLOCKED` | `mission.blockingReason` set |
+| `BLOCKED_EXECUTION` | `ATTEMPT_QUARANTINED` | Attempt `executionQuarantine` set |
+| `MANDATORY_HUMAN_DECISION` | `MISSION_DRAFT_NEXT_ACTION` | Mission `DRAFT` |
+| `MANDATORY_HUMAN_DECISION` | `PLAN_APPROVAL_REQUIRED` | Mission `AWAITING_PLAN_APPROVAL` |
+| `MANDATORY_HUMAN_DECISION` | `WORK_ORDER_APPROVAL_REQUIRED` | WorkOrder `AWAITING_APPROVAL` |
+| `MANDATORY_HUMAN_DECISION` | `HUMAN_REVIEW_REQUIRED` | Attempt `factoryContinuation.status = AWAITING_HUMAN_REVIEW` |
+| `MANDATORY_HUMAN_DECISION` | `MISSION_HUMAN_ACTION_REQUIRED` | `mission.requiredHumanAction` set |
+| `FINAL_ACCEPTANCE` | `MISSION_ACCEPTANCE_REQUIRED` | Mission `AWAITING_ACCEPTANCE` |
+| `PUBLICATION_APPROVAL` | `PUBLICATION_APPROVAL_REQUIRED` | Attempt `factoryContinuation.status = READY_TO_PUBLISH` |
+
+Decisions are read-only records. No operation lets the application answer one.
+
+## 3. `enterprise.result` (extended, G1)
+
+Request unchanged. The signed response keeps the v1 fields; changes:
+
+- `scope`: `'ISOLATED_DETERMINISTIC'` when every WorkOrder settled on the isolated zero-charge basis (v1 behavior for that
+  case), otherwise `'ACCOUNTED_EXECUTION'`.
+- `workOrders[i]` keeps all v1 fields and adds `accounting`, `publication`, `worker`:
+
+```
+accounting = {
+  basis: 'DETERMINISTIC_ENGINEERING_ZERO_CHARGE' | 'GOVERNED_INFERENCE_RECEIPTED',
+  settlementDigest: string,           // isolated: enterpriseSettlement.digest; accounted: enterpriseDigest of the settled ledger
+  totalCostMicrousd: number,          // isolated: 0
+  authorizedCeilingMicrousd: number | null,
+  reservationIds: string[], receiptIds: string[], reconciliationIds: string[], providerCalls: number   // [] / 0 for isolated
+}
+publication = { state: 'NOT_PUBLISHED'|'AWAITING_HUMAN_REVIEW'|'READY_TO_PUBLISH'|'PUBLICATION_AUTHORIZED'|'PUBLISHED'|'CLOSED',
+                candidateRevision: string|null, publishedAt: number|null, publicationValidUntil: number|null }
+worker = { workerId: string|null, claimedBy: string|null, hostId: string|null, sandboxAllocationId: string|null }   // producer Attempt
+```
+
+For `GOVERNED_INFERENCE_RECEIPTED` items the isolated-only fields (`provider`, `runtimeImage`, `reservationDigest`,
+`proofDigest`, `verifierSettlementDigest`) are `null`; `factoryVersion` is the Attempt's `factoryConfigurationDigest`.
+A WorkOrder is `GOVERNED_INFERENCE_RECEIPTED` only when ALL hold; any miss adds a reason and the Result is `NOT_AVAILABLE`:
+
+1. The project has no `enterpriseAccountingMode` (the isolated-deterministic paid-authority fence is untouched).
+2. The source Attempt has no enterprise reservation, carries a `work-order-cost-authorization/v1` authorization, and every
+   inference reservation for it is terminal with no `PERSISTED`/`CLAIMED`/`AMBIGUOUS` intent.
+3. Every intent has exactly one receipt with known delivery, `costCompleteness COMPLETE`, a non-`UNKNOWN` cost, `ESTIMATED`
+   costs reconciled by a `COMPLETE` provider reconciliation; total cost <= reservation ceiling and <= authorization hard limit.
+4. The verifier Attempt is a distinct `VERIFICATION` Attempt on the exact WorkOrder revision with provably zero spend and no
+   inference reservations, and the existing independent-verification gate returns eligible/current/`SUCCESS`.
+5. Exact-candidate evidence: gate candidate == verification receipt candidate == `factoryContinuation.candidateRevision` when present.
+6. The source Attempt was claimed by a worker (`lease.workerId` or `executionClaimedBy` present).
+
+New reason codes (additive): `ACCOUNTING_SETTLEMENT_REQUIRED: <workOrderId>: <code>`, `PUBLICATION_CANDIDATE_MISMATCH`,
+`WORKER_ATTRIBUTION_REQUIRED`. `SETTLEMENT_REQUIRED` and all v1 reasons are unchanged.
+
+## 4. `enterprise.artifact` (new, G5)
+
+Request (strict keys):
+```
+{ operation:'enterprise.artifact', connectionId, missionId, expectedPlanDigest: sha256,
+  kind: 'RUN_ARTIFACT' | 'VERIFICATION_RECEIPT' | 'EVIDENCE_ENVELOPE', id: string }
+```
+Authorization: the connection must be Result-scoped to `missionId` and the approved Plan digest must match (same checks as
+`enterprise.result`; stale digest -> `ENTERPRISE_PLAN_STALE`). The requested row must be tenant/project/Mission scoped and
+reachable from the Mission: a `RUN_ARTIFACT` via a `missionHandoffs.artifactIds`, a Mission receipt's `linkedRunArtifactIds`
+or an evidence envelope's `artifactIds`; an `EVIDENCE_ENVELOPE` via a Mission receipt's `evidenceEnvelopeIds`; a
+`VERIFICATION_RECEIPT` by Mission scope. Anything else: `ENTERPRISE_RESULT_BINDING`.
+
+Response `response`:
+```
+{ schema:'enterprise-artifact-retrieval/v1', missionId, plan: <result scope>, kind, id, workOrderId,
+  status: 'AVAILABLE' | 'REFERENCE_ONLY',
+  record: { ... },                    // kind-specific descriptor, below
+  recordDigest: string,               // enterpriseDigest(record)
+  content: null | { encoding:'base64', mediaType: string, bytes: number, sha256: string, base64: string },   // <= 256000 bytes
+  integrity: { storedContentHash: string|null, computedSha256: string|null, verified: boolean },
+  observedAt, freshUntil, executionAuthority:'NONE' }
+```
+- `RUN_ARTIFACT`: `record = { artifactType, name, description, repositoryPath, externalLocation, contentHash, producer, workflowRunId, sensitivity, retentionPolicy, createdAt }`.
+  `content` is returned (`AVAILABLE`) only when Mission Control itself holds the bytes inline (the retained authenticated
+  result bundle) AND `sha256(bytes) == contentHash`; a hash mismatch fails closed (`ENTERPRISE_RESULT_BINDING`). Artifacts whose
+  bytes live in the repository or an external location are `REFERENCE_ONLY` (`content: null`, `integrity.verified: false`):
+  Mission Control does not proxy bytes it does not hold. Retrieve them from `repositoryPath` at the verified candidate revision.
+- `VERIFICATION_RECEIPT`: `record = { status, verdict, verdictReasons, candidateRevision, sourceRevision, sourceAttemptId, verificationAttemptId, verificationRunId, verificationPlanDigest, verificationContractDigest, checks, criterionCoverage, evidenceEnvelopeIds, linkedRunArtifactIds, validUntil, invalidatedAt, recordedAt }`; `content: null`; `status: 'AVAILABLE'` (the record is the evidence; verify with `recordDigest`).
+- `EVIDENCE_ENVELOPE`: `record = { checkId, category, result, summary, tool, producer, independence, acceptanceCriterionIds, sourceAttemptId, verificationAttemptId, sourceRevision, candidateRevision, artifactIds, artifactReferences, contentHash, provenance, recordedAt }`; cross-checked against the owning receipt (candidate and Attempt ids must match) or the request fails closed.
+
+## 5. Errors (unchanged vocabulary)
+
+`ENTERPRISE_ACCESS_DENIED`, `ENTERPRISE_RESULT_BINDING`, `ENTERPRISE_PLAN_STALE`, `ENTERPRISE_REQUEST_INVALID`. No new codes.
+
+## 6. Shared types
+
+`packages/shared/src/sofieEnterprise.ts`: `SOFIE_CAPABILITIES` gains `'enterprise.artifact'`; `EnterpriseRequest` gains the
+`enterprise.artifact` variant; `validateEnterpriseRequest` validates it. `SofieDecision` and `SOFIE_DECISION_KINDS` are exported there.
+
+## 7. Runtime contract
+
+`RUNTIME_CONTRACT_VERSION` stays **76**: no public Convex function was added or had its args/returns validator changed
+(`sofieEnterprise:command` still takes `{ envelope, payloadJson }`; the new operation travels inside `payloadJson`), and no
+table or index was added. The guard result (`node scripts/check-runtime-contract.mjs`) is recorded in the PR.
