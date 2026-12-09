@@ -77,3 +77,9 @@ vendor/fab/runtime/
 # Python bytecode (was previously tracked by mistake)
 __pycache__/
 *.py[cod]
+
+# Added by daily-repo-improvement (Python tooling under .claude/ scripts/examples)
+*.pyc
+.pytest_cache/
+.venv/
+venv/
