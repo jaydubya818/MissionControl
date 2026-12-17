@@ -44,6 +44,7 @@
   ],
   "git": {
     "deploymentEnabled": {
+      "codex/recover-poll-health-v4": false,
       "codex/mc-hosted-auth-20261105": false,
       "codex/mc-hosted-confirm-bridge-20261105": false,
       "codex/ui-e2e-20261102": false,
