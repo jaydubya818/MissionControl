@@ -1,4 +1,5 @@
 import { IdlePollGate, idleMaxMs } from "./idlePollGate";
+import { OperationalErrorLog, PollHealthTracker, classifyError, pollStaleAfterMs, type ClassifiedError, type OperationalErrorRecord, type PollStage, type WorkerPollHealth } from "./workerPollHealth";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { DOCKER_BEDROCK_CANDIDATE_IDENTITY } from "./dockerBedrockIdentity.js";
@@ -191,6 +192,43 @@ export interface FactoryAttemptWorkerStatus {
   credentialsConfigured: boolean;
   reconciliationEnabled: boolean;
   cleanupHealth: SandboxCleanupHealth | null;
+  poll: WorkerPollHealth;
+  reconciliation: FactoryReconciliationHealth;
+  operationalErrors: Record<FactoryOperationalErrorCategory, OperationalErrorRecord<FactoryOperationalErrorCode> | null>;
+}
+
+type FactoryOperationalErrorCategory = "run" | "cleanup" | "dispatch" | "delivery";
+/** Closed set of codes retained for /health. No exception, provider or result text is kept. */
+export type FactoryOperationalErrorCode =
+  | ClassifiedError["code"]
+  | "VERIFICATION_ATTEMPT_NOT_COMPLETED"
+  | "OFFLINE_EXECUTION_NOT_SUCCESSFUL"
+  | "REMOTE_SANDBOX_NOT_COMPLETED"
+  | "HARNESS_EXECUTION_NOT_COMPLETED"
+  | "RESULT_NOT_COMPLETED"
+  | "CANDIDATE_SCOPE_INVALID"
+  | "CANDIDATE_EMPTY"
+  | "CANDIDATE_MUTATED_DURING_VERIFICATION"
+  | "INDEPENDENT_VERIFICATION_FAILED"
+  | "CLEANUP_RESOURCES_FAILED"
+  | "REMOTE_DISPATCH_REQUIRES_SCOPE"
+  | "REMOTE_DISPATCH_BLOCKED_CLEANUP_UNHEALTHY"
+  | "OFFLINE_DELIVERY_FAILED"
+  | "OFFLINE_DELIVERY_AND_JOURNAL_FAILED";
+
+/** Orphan reconciliation as its own dependency: its outcome is kept until a later reconciliation replaces it. */
+export interface FactoryReconciliationHealth {
+  enabled: boolean;
+  /** NOT_RUN, SUCCEEDED (every resource reconciled), INCOMPLETE (returned with failed resources) or FAILED (threw). */
+  state: "NOT_RUN" | "SUCCEEDED" | "INCOMPLETE" | "FAILED";
+  lastAttemptAt: number | null;
+  lastSucceededAt: number | null;
+  lastIncompleteAt: number | null;
+  lastFailedAt: number | null;
+  lastFailure: ClassifiedError | null;
+  failedResources: number | null;
+  /** Earliest time the existing 60 s throttle allows the next attempt. */
+  nextEligibleAt: number | null;
 }
 
 export interface FactoryAttemptWorkerDependencies {
@@ -305,6 +343,12 @@ export class FactoryAttemptWorker {
   private failedCount = 0;
   private lastPollAt: number | null = null;
   private lastError: string | null = null;
+  private readonly pollHealth: PollHealthTracker;
+  private readonly operationalErrors = new OperationalErrorLog<FactoryOperationalErrorCategory, FactoryOperationalErrorCode>(["run", "cleanup", "dispatch", "delivery"]);
+  private readonly reconciliation: Omit<FactoryReconciliationHealth, "enabled" | "nextEligibleAt"> = {
+    state: "NOT_RUN", lastAttemptAt: null, lastSucceededAt: null, lastIncompleteAt: null, lastFailedAt: null,
+    lastFailure: null, failedResources: null,
+  };
   private lastReconcileAt = 0;
   private cleanupHealth: SandboxCleanupHealth | null = null;
   private readonly adapters: HarnessAdapterRegistry;
@@ -322,7 +366,9 @@ export class FactoryAttemptWorker {
     this.adapters = adapters instanceof HarnessAdapterRegistry
       ? adapters
       : new HarnessAdapterRegistry([adapters]);
-    this.idleGate = new IdlePollGate(this.pollIntervalMs, idleMaxMs(process.env.FACTORY_IDLE_POLL_MAX_MS));
+    const maxIdleMs = idleMaxMs(process.env.FACTORY_IDLE_POLL_MAX_MS);
+    this.idleGate = new IdlePollGate(this.pollIntervalMs, maxIdleMs);
+    this.pollHealth = new PollHealthTracker(pollStaleAfterMs(this.pollIntervalMs, maxIdleMs));
     if (this.enabled && this.adapters.registrations().length === 0) {
       throw new Error("Factory execution is enabled, but no harness adapters were explicitly configured.");
     }
@@ -364,6 +410,14 @@ export class FactoryAttemptWorker {
       credentialsConfigured: Boolean(this.dependencies.getGithubAppId() && privateKeyConfigured),
       reconciliationEnabled: Boolean(this.scope),
       cleanupHealth: this.cleanupHealth,
+      poll: this.pollHealth.snapshot(),
+      reconciliation: {
+        ...this.reconciliation,
+        lastFailure: this.reconciliation.lastFailure ? { ...this.reconciliation.lastFailure } : null,
+        enabled: Boolean(this.scope),
+        nextEligibleAt: this.reconciliation.lastAttemptAt === null ? null : this.reconciliation.lastAttemptAt + 60_000,
+      },
+      operationalErrors: this.operationalErrors.snapshot(),
     };
   }
 
@@ -371,10 +425,14 @@ export class FactoryAttemptWorker {
     if (!this.enabled || this.polling || this.stopped) return;
     this.polling = true;
     this.lastPollAt = Date.now();
+    this.pollHealth.started();
     let hadWork = false;
+    let stage: PollStage = "OFFLINE_REPLAY";
     try {
       await this.replayOfflineResponses();
-      await this.reconcileOrphans();
+      stage = "RECONCILIATION";
+      await this.reconcileOrphansTracked();
+      stage = "DISCOVERY";
       const [pending, running] = await Promise.all([
         this.client.query(ConvexQueries.workflowRuns.list as any, factoryRunQueryArgs("PENDING", this.scope)),
         this.client.query(ConvexQueries.workflowRuns.list as any, factoryRunQueryArgs("RUNNING", this.scope)),
@@ -392,6 +450,8 @@ export class FactoryAttemptWorker {
           this.lastError = !this.scope
             ? "Remote sandbox dispatch requires a repository-scoped canonical worker."
             : "Remote sandbox dispatch is blocked while orphan cleanup is unhealthy.";
+          this.operationalErrors.record("dispatch",
+            !this.scope ? "REMOTE_DISPATCH_REQUIRES_SCOPE" : "REMOTE_DISPATCH_BLOCKED_CLEANUP_UNHEALTHY", run?._id);
           continue;
         }
         const releaseSharedSlot = this.tryAcquireSharedSlot?.() ?? null;
@@ -402,6 +462,7 @@ export class FactoryAttemptWorker {
           .catch((error) => {
             this.failedCount += 1;
             this.lastError = safeError(error);
+            this.operationalErrors.record("run", classifyError(error).code, run._id);
             console.error(`[factory-worker] Attempt ${run.runId} failed: ${this.lastError}`);
           })
           .finally(() => {
@@ -411,12 +472,45 @@ export class FactoryAttemptWorker {
         this.activeTasks.add(task);
         void task.finally(() => this.activeTasks.delete(task));
       }
+      // Offline replay, reconciliation (when due) and both discovery queries returned. That is only a complete
+      // poll when reconciliation is not still unresolved or incomplete (it may be inside its 60 s throttle).
+      if (this.reconciliation.state === "FAILED") this.pollHealth.degraded("RECONCILIATION_UNRESOLVED");
+      else if (this.reconciliation.state === "INCOMPLETE") this.pollHealth.degraded("CLEANUP_INCOMPLETE");
+      else this.pollHealth.succeeded();
     } catch (error) {
       this.lastError = safeError(error);
+      this.pollHealth.failed(stage, classifyError(error));
       console.error(`[factory-worker] Poll failed: ${this.lastError}`);
     } finally {
       this.idleGate.record(hadWork);
       this.polling = false;
+    }
+  }
+
+  /** Runs the unchanged reconcileOrphans (and its unchanged 60 s throttle) and records its outcome as health. */
+  private async reconcileOrphansTracked() {
+    const before = this.lastReconcileAt;
+    try {
+      await this.reconcileOrphans();
+    } catch (error) {
+      if (this.lastReconcileAt !== before) {
+        this.reconciliation.state = "FAILED";
+        this.reconciliation.lastAttemptAt = this.lastReconcileAt;
+        this.reconciliation.lastFailedAt = Date.now();
+        this.reconciliation.lastFailure = classifyError(error);
+      }
+      throw error;
+    }
+    if (this.lastReconcileAt === before) return; // disabled or throttled: the previous outcome stands
+    const failedResources = this.cleanupHealth?.failed ?? 0;
+    this.reconciliation.lastAttemptAt = this.lastReconcileAt;
+    this.reconciliation.failedResources = failedResources;
+    if (failedResources > 0) {
+      this.reconciliation.state = "INCOMPLETE";
+      this.reconciliation.lastIncompleteAt = Date.now();
+    } else {
+      this.reconciliation.state = "SUCCEEDED";
+      this.reconciliation.lastSucceededAt = Date.now();
     }
   }
 
@@ -465,7 +559,14 @@ export class FactoryAttemptWorker {
     });
     if (this.cleanupHealth.failed > 0) {
       this.lastError = `Sandbox reconciliation failed for ${this.cleanupHealth.failed} resource(s).`;
+      this.operationalErrors.record("cleanup", "CLEANUP_RESOURCES_FAILED");
     }
+  }
+
+  /** A terminal Attempt failure that is reported and returned (not thrown): the same counter, plus a run code. */
+  private recordRunFailure(runId: unknown, code: FactoryOperationalErrorCode) {
+    this.failedCount += 1;
+    this.operationalErrors.record("run", code, runId);
   }
 
   private async replayOfflineResponses() {
@@ -486,13 +587,19 @@ export class FactoryAttemptWorker {
       if (response?.retained !== true || response.authoritative !== false) throw new Error("Offline response retention was not acknowledged.");
       await markFactoryOfflineResponseDelivered(owner, owner.offlineResponse!.packetSha256);
       } catch (error) {
-        this.lastError = `Offline response delivery failed: ${safeError(error)}`;
+        // Operation-local values: concurrent Attempts may replace or clear the shared lastError while this awaits.
+        const deliveryError = `Offline response delivery failed: ${safeError(error)}`;
+        let code: FactoryOperationalErrorCode = "OFFLINE_DELIVERY_FAILED";
+        this.lastError = deliveryError;
         try {
-          await recordFactoryOfflineDeliveryFailure(owner, owner.offlineResponse!.packetSha256, this.lastError);
+          await recordFactoryOfflineDeliveryFailure(owner, owner.offlineResponse!.packetSha256, deliveryError);
         } catch (journalError) {
-          this.lastError += `; delivery failure persistence failed: ${safeError(journalError)}`;
-          console.error(this.lastError);
+          const combined = `${deliveryError}; delivery failure persistence failed: ${safeError(journalError)}`;
+          code = "OFFLINE_DELIVERY_AND_JOURNAL_FAILED";
+          this.lastError = combined;
+          console.error(combined);
         }
+        this.operationalErrors.record("delivery", code, owner.workflowRunId);
       }
     }
   }
@@ -674,7 +781,7 @@ export class FactoryAttemptWorker {
       assertHarnessAdapterIdentity(manifest, adapterRegistration);
       if (verificationAttempt) {
         const completed = await this.executeVerificationAttempt({ claim, manifest, report, controller });
-        if (completed === false) this.failedCount += 1;
+        if (completed === false) this.recordRunFailure(run._id, "VERIFICATION_ATTEMPT_NOT_COMPLETED");
         else this.completedCount += 1;
         this.lastError = null;
         return;
@@ -872,7 +979,7 @@ export class FactoryAttemptWorker {
             status: parsed.result.status === "CANCELED" ? "CANCELED" : "FAILED",
             failureReason: `Offline execution ${parsed.result.status}; retained exact runtime response for this lease.`,
           } });
-          this.failedCount += 1;
+          this.recordRunFailure(run._id, "OFFLINE_EXECUTION_NOT_SUCCESSFUL");
           return;
         }
         if (!await current()) throw new Error("Offline Attempt authority expired before candidate materialization.");
@@ -972,7 +1079,7 @@ export class FactoryAttemptWorker {
               remoteFailure: remoteSession.bundle.failure,
             },
           });
-          this.failedCount += 1;
+          this.recordRunFailure(run._id, "REMOTE_SANDBOX_NOT_COMPLETED");
           return;
         }
         await (this.dependencies.materializeRemoteCandidate ?? materializeRemoteCandidate)({
@@ -1069,7 +1176,7 @@ export class FactoryAttemptWorker {
             artifacts: executionArtifacts,
             terminal: { status: result.status === "CANCELED" ? "CANCELED" : "FAILED", failureReason: result.error ?? `${adapterCapabilities.displayName} execution failed.` },
           });
-          this.failedCount += 1;
+          this.recordRunFailure(run._id, "HARNESS_EXECUTION_NOT_COMPLETED");
           return;
         }
         structuredResult = parseFactoryResult(normalizedResult.output);
@@ -1088,7 +1195,7 @@ export class FactoryAttemptWorker {
             remoteFailure: remoteTerminalFailure(remoteSession, "DETERMINISTIC_GATE_FAILURE", "RESULT_VALIDATION", failureReason),
           },
         });
-        this.failedCount += 1;
+        this.recordRunFailure(run._id, "RESULT_NOT_COMPLETED");
         return;
       }
 
@@ -1119,7 +1226,7 @@ export class FactoryAttemptWorker {
             remoteFailure: remoteTerminalFailure(remoteSession, "CANDIDATE_SCOPE_INVALID", "CANDIDATE", failureReason),
           },
         });
-        this.failedCount += 1;
+        this.recordRunFailure(run._id, "CANDIDATE_SCOPE_INVALID");
         return;
       }
       if (scopeResult.changedFiles.length === 0) {
@@ -1135,7 +1242,7 @@ export class FactoryAttemptWorker {
             remoteFailure: remoteTerminalFailure(remoteSession, "CANDIDATE_EMPTY", "CANDIDATE", failureReason),
           },
         });
-        this.failedCount += 1;
+        this.recordRunFailure(run._id, "CANDIDATE_EMPTY");
         return;
       }
 
@@ -1248,7 +1355,7 @@ export class FactoryAttemptWorker {
               remoteFailure: remoteTerminalFailure(remoteSession, "CANDIDATE_MUTATED_DURING_VERIFICATION", "CANDIDATE", reason),
             },
           });
-          this.failedCount += 1;
+          this.recordRunFailure(run._id, "CANDIDATE_MUTATED_DURING_VERIFICATION");
           return;
         }
         const verificationReport = await report({
@@ -1272,7 +1379,7 @@ export class FactoryAttemptWorker {
             failureReason: reason,
             remoteFailure: remoteTerminalFailure(remoteSession, "INDEPENDENT_VERIFICATION_FAILED", "RESULT_VALIDATION", reason),
           } });
-          this.failedCount += 1;
+          this.recordRunFailure(run._id, "INDEPENDENT_VERIFICATION_FAILED");
           return;
         }
       }
