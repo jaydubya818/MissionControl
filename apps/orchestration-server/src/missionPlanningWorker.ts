@@ -1,5 +1,5 @@
 import { IdlePollGate, idleMaxMs } from "./idlePollGate";
-import { OperationalErrorLog, PollHealthTracker, classifyError, pollStaleAfterMs, safeIdentifier, type ClassifiedError, type OperationalErrorRecord, type WorkerPollHealth } from "./workerPollHealth";
+import { OperationalErrorLog, PollHealthTracker, classifyError, pollStaleAfterMs, type ClassifiedError, type OperationalErrorRecord, type WorkerPollHealth } from "./workerPollHealth";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ConvexHttpClient } from "convex/browser";
@@ -59,7 +59,7 @@ export interface MissionPlanningWorkerStatus {
   lastError: string | null;
   /** Communication freshness: whether the claim round trip completed and was well formed. */
   poll: WorkerPollHealth;
-  /** Planning readiness, separate from communication: what the last well-formed claim answered. */
+  /** Planning readiness, separate from communication: unknown after any failed claim. */
   readiness: PlanningReadiness;
   operationalErrors: { run: OperationalErrorRecord<ClassifiedError["code"]> | null };
 }
@@ -70,19 +70,26 @@ const NO_CLAIMABLE_PLANNING_RUN = "NO_CLAIMABLE_PLANNING_RUN";
 export interface PlanningReadiness {
   /** UNKNOWN until a well-formed claim answer; IDLE = nothing to plan; BLOCKED = a run exists but cannot be claimed. */
   state: "UNKNOWN" | "IDLE" | "WORK_CLAIMED" | "BLOCKED";
-  /** Server blocker code when it is identifier-shaped, else UNRECOGNIZED_BLOCKER; never free text. */
+  /** Server blocker code when explicitly recognized, else UNRECOGNIZED_BLOCKER; never free text. */
   blockerCode: string | null;
   at: number | null;
 }
 
 /** Well-formed: claimed true with a run, or claimed false with a reason string. Anything else is malformed. */
 function classifyPlanningClaim(claim: unknown): { state: "IDLE" | "WORK_CLAIMED" | "BLOCKED"; blockerCode: string | null } | null {
-  if (!claim || typeof claim !== "object") return null;
-  const value = claim as { claimed?: unknown; run?: unknown; reason?: unknown };
-  if (value.claimed === true) return value.run && typeof value.run === "object" ? { state: "WORK_CLAIMED", blockerCode: null } : null;
-  if (value.claimed !== false || typeof value.reason !== "string") return null;
+  if (!claim || typeof claim !== "object" || Array.isArray(claim)) return null;
+  const value = claim as { claimed?: unknown; run?: { _id?: unknown }; host?: { checkoutRoot?: unknown }; reason?: unknown };
+  if (value.claimed === true) {
+    if ("reason" in value || Array.isArray(value.run) || Array.isArray(value.host) ||
+        typeof value.run?._id !== "string" || !value.run._id.trim() ||
+        typeof value.host?.checkoutRoot !== "string" || !value.host.checkoutRoot.trim()) return null;
+    return { state: "WORK_CLAIMED", blockerCode: null };
+  }
+  if (value.claimed !== false || "run" in value || "host" in value ||
+      typeof value.reason !== "string" || !value.reason.trim()) return null;
   if (value.reason === NO_CLAIMABLE_PLANNING_RUN) return { state: "IDLE", blockerCode: null };
-  return { state: "BLOCKED", blockerCode: safeIdentifier(value.reason) ?? "UNRECOGNIZED_BLOCKER" };
+  const known = ["PLANNING_HOST_BINDING_STALE", "PLANNING_FACTORY_VERSION_STALE"];
+  return { state: "BLOCKED", blockerCode: known.includes(value.reason) ? value.reason : "UNRECOGNIZED_BLOCKER" };
 }
 
 export class MissionPlanningWorker {
@@ -171,15 +178,17 @@ export class MissionPlanningWorker {
         leaseDurationMs: PLANNING_LEASE_MS,
       });
       // A well-formed answer (work, idle or blocked) is a complete poll; readiness is reported separately.
-      // A malformed or absent answer is a failed poll, never a healthy idle. Control flow is unchanged.
+      // A malformed or absent answer is a failed poll, never a healthy idle. Only validated claims may start work.
       const answer = classifyPlanningClaim(claim);
       if (answer) {
         this.pollHealth.succeeded();
         this.readiness = { ...answer, at: Date.now() };
       } else {
+        this.readiness = { state: "UNKNOWN", blockerCode: null, at: null };
         this.pollHealth.failed("CLAIM", "MALFORMED_RESPONSE");
+        return;
       }
-      if (!claim?.claimed || !claim.run) return;
+      if (answer.state !== "WORK_CLAIMED") return;
       hadWork = true;
       const controller = new AbortController();
       const task = this.execute(claim.run, claim.host, leaseId, controller)
@@ -197,6 +206,7 @@ export class MissionPlanningWorker {
       slotTransferred = true;
     } catch (error) {
       this.lastError = safeError(error);
+      this.readiness = { state: "UNKNOWN", blockerCode: null, at: null };
       this.pollHealth.failed("CLAIM", classifyError(error));
       console.error(`[planning-worker] Poll failed: ${this.lastError}`);
     } finally {

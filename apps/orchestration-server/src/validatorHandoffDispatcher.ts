@@ -52,6 +52,16 @@ interface EligibleHandoff {
   factoryDefinitionVersionId: string;
 }
 
+function validHandoff(value: unknown): value is EligibleHandoff {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Partial<EligibleHandoff>;
+  return [row.workOrderId, row.predecessorWorkOrderId, row.factoryDefinitionVersionId]
+    .every(id => typeof id === "string" && id.trim().length > 0) &&
+    typeof row.expectedCandidateSha === "string" && /^[a-f0-9]{40}$/i.test(row.expectedCandidateSha) &&
+    typeof row.validatorRevisionNumber === "number" && Number.isSafeInteger(row.validatorRevisionNumber) &&
+    row.validatorRevisionNumber > 0;
+}
+
 export class ValidatorHandoffDispatcher {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private readonly idleGate: IdlePollGate;
@@ -130,15 +140,13 @@ export class ValidatorHandoffDispatcher {
         limit: MAX_PER_TICK,
       });
       listed = true;
-      const eligible: EligibleHandoff[] = Array.isArray(discovery?.eligible) ? discovery.eligible.slice(0, MAX_PER_TICK) : [];
+      const wellFormed = Array.isArray(discovery?.eligible) && discovery.eligible.every(validHandoff);
+      const eligible: EligibleHandoff[] = wellFormed ? discovery.eligible.slice(0, MAX_PER_TICK) : [];
       for (const handoff of eligible) {
         if (this.stopped) break;
         if (await this.dispatch(handoff)) dispatched += 1;
       }
       if (dispatched > 0) this.lastError = null;
-      // Eligibility and dispatch above are unchanged (a malformed answer still dispatches nothing). Only a
-      // well-formed answer, including a legitimately empty one, completes the poll; dispatch refusals are separate.
-      const wellFormed = Boolean(discovery) && typeof discovery === "object" && Array.isArray(discovery.eligible);
       this.discovery = wellFormed
         ? { outcome: discovery.eligible.length > 0 ? "ELIGIBLE" : "EMPTY", eligibleCount: discovery.eligible.length, at: this.now() }
         : { outcome: "MALFORMED", eligibleCount: null, at: this.now() };

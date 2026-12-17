@@ -437,6 +437,11 @@ export class FactoryAttemptWorker {
         this.client.query(ConvexQueries.workflowRuns.list as any, factoryRunQueryArgs("PENDING", this.scope)),
         this.client.query(ConvexQueries.workflowRuns.list as any, factoryRunQueryArgs("RUNNING", this.scope)),
       ]) as [any[], any[]];
+      if (![pending, running].every(rows => Array.isArray(rows) && rows.every(row =>
+        row && typeof row._id === "string" && row._id.trim().length > 0))) {
+        this.pollHealth.failed("DISCOVERY", "MALFORMED_RESPONSE");
+        return;
+      }
       hadWork = pending.length + running.length > 0 || this.active.size > 0;
       for (const run of [...pending, ...running]) {
         if (this.stopped || this.active.size >= (this.identity?.maxConcurrentRuns ?? 1)) break;
@@ -554,7 +559,11 @@ export class FactoryAttemptWorker {
             credentialRevocation: receipt.credentialRevocation,
           },
         });
-        await this.client.action(ConvexActions.serviceCommands.reportFactorySandboxReconcile as any, reportCommand);
+        const report = await this.client.action(ConvexActions.serviceCommands.reportFactorySandboxReconcile as any, reportCommand);
+        // An already absent allocation is an idempotent terminal outcome.
+        if (report?.reconciled !== true && !(report?.reconciled === false && report.reason === "already-absent")) {
+          throw new Error("Sandbox reconciliation was not acknowledged.");
+        }
       },
     });
     if (this.cleanupHealth.failed > 0) {

@@ -290,6 +290,10 @@ function planningWorker(answer: () => unknown) {
 describe("MissionPlanningWorker claim answers", () => {
   it.each([
     ["absent", undefined], ["null", null], ["empty object", {}], ["claimed without a run", { claimed: true }],
+    ["empty run", { claimed: true, run: {} }],
+    ["missing host", { claimed: true, run: { _id: "r" } }],
+    ["contradictory idle", { claimed: false, reason: "NO_CLAIMABLE_PLANNING_RUN", run: {} }],
+    ["truthy claim", { claimed: "yes", run: { _id: "r" }, host: { checkoutRoot: "/invalid" } }],
     ["refusal without a reason", { claimed: false }], ["non-boolean claimed", { claimed: "yes" }],
   ])("treats a malformed claim answer (%s) as a failed poll, never a healthy idle", async (_label, answer) => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -318,6 +322,19 @@ describe("MissionPlanningWorker claim answers", () => {
     expect(worker.status().readiness).toEqual({ state: "IDLE", blockerCode: null, at: T0 + 60_000 });
   });
 
+  it("clears a previous idle answer on malformed input", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    let answer: unknown = { claimed: false, reason: "NO_CLAIMABLE_PLANNING_RUN" };
+    const { worker } = planningWorker(() => answer);
+    await worker.tick();
+    expect(worker.status().readiness.state).toBe("IDLE");
+    vi.setSystemTime(T0 + 60_000);
+    answer = {};
+    await worker.tick();
+    expect(worker.status().readiness).toEqual({ state: "UNKNOWN", blockerCode: null, at: null });
+  });
+
   it("never exposes a free-text blocker", async () => {
     const { worker } = planningWorker(() => ({ claimed: false, reason: `Profile blocked: ${SECRET}` }));
     await worker.tick();
@@ -329,6 +346,7 @@ describe("MissionPlanningWorker claim answers", () => {
 // ------------------------------------------------------------------ validator: malformed vs empty discovery
 describe("ValidatorHandoffDispatcher discovery answers", () => {
   it.each([
+    ["partial row", { eligible: [{ workOrderId: "partial" }] }], ["null row", { eligible: [null] }],
     ["absent", undefined], ["null", null], ["empty object", {}], ["string eligible", { eligible: "x" }], ["object eligible", { eligible: {} }],
   ])("treats a malformed discovery (%s) as a failed poll and still dispatches nothing", async (_label, answer) => {
     const client = { action: vi.fn(async () => answer) };

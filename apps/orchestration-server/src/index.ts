@@ -690,6 +690,11 @@ app.route(
   createExecutionIntentShadowApp(EXECUTION_INTENT_SHADOW_CONFIG, executionIntentShadowStore),
 );
 
+// Never serialize internal worker diagnostics, identifiers or nested cleanup errors here.
+function publicWorkerHealth(worker: { enabled: boolean; poll: { freshness: string } }) {
+  return { enabled: worker.enabled, poll: { freshness: worker.poll.freshness } };
+}
+
 // Health check (unauthenticated for load balancers)
 app.get("/health", (c) => {
   return c.json({
@@ -698,10 +703,10 @@ app.get("/health", (c) => {
     convexUrl: CONVEX_URL ? "configured" : "missing",
     tickCount,
     lastTickAt,
-    activeAgents: Array.from(activeAgents.keys()),
-    factoryAttemptWorker: factoryAttemptWorker.status(),
-    missionPlanningWorker: missionPlanningWorker.status(),
-    validatorHandoffDispatcher: validatorHandoffDispatcher.status(),
+    activeAgentCount: activeAgents.size,
+    factoryAttemptWorker: publicWorkerHealth(factoryAttemptWorker.status()),
+    missionPlanningWorker: publicWorkerHealth(missionPlanningWorker.status()),
+    validatorHandoffDispatcher: publicWorkerHealth(validatorHandoffDispatcher.status()),
     codexFactoryWorker: CODEX_FACTORY_WORKER_ENABLED ? "enabled" : "disabled",
     shadowProviderOnly: SHADOW_PROVIDER_ONLY,
   });
