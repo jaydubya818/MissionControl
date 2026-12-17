@@ -1,6 +1,7 @@
 import type { ConvexHttpClient } from "convex/browser";
 import { ConvexActions } from "./convexCalls.js";
 import { IdlePollGate, idleMaxMs } from "./idlePollGate.js";
+import { OperationalErrorLog, PollHealthTracker, classifyError, pollStaleAfterMs, type ClassifiedError, type OperationalErrorRecord, type WorkerPollHealth } from "./workerPollHealth.js";
 import { createSignedServiceCommand } from "./serviceCommandClient.js";
 
 /**
@@ -35,7 +36,13 @@ export interface ValidatorHandoffStatus {
   duplicateCount: number;
   failedCount: number;
   lastError: string | null;
+  poll: WorkerPollHealth;
+  /** What the last discovery answered. MALFORMED is a failed poll; EMPTY is a legitimate idle discovery. */
+  discovery: { outcome: "UNKNOWN" | "EMPTY" | "ELIGIBLE" | "MALFORMED"; eligibleCount: number | null; at: number | null };
+  operationalErrors: { dispatch: OperationalErrorRecord<ValidatorDispatchErrorCode> | null };
 }
+
+type ValidatorDispatchErrorCode = ClassifiedError["code"] | "DISPATCH_REFUSED";
 
 interface EligibleHandoff {
   workOrderId: string;
@@ -43,6 +50,16 @@ interface EligibleHandoff {
   expectedCandidateSha: string;
   validatorRevisionNumber: number;
   factoryDefinitionVersionId: string;
+}
+
+function validHandoff(value: unknown): value is EligibleHandoff {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Partial<EligibleHandoff>;
+  return [row.workOrderId, row.predecessorWorkOrderId, row.factoryDefinitionVersionId]
+    .every(id => typeof id === "string" && id.trim().length > 0) &&
+    typeof row.expectedCandidateSha === "string" && /^[a-f0-9]{40}$/i.test(row.expectedCandidateSha) &&
+    typeof row.validatorRevisionNumber === "number" && Number.isSafeInteger(row.validatorRevisionNumber) &&
+    row.validatorRevisionNumber > 0;
 }
 
 export class ValidatorHandoffDispatcher {
@@ -55,6 +72,9 @@ export class ValidatorHandoffDispatcher {
   private failedCount = 0;
   private lastPollAt: number | null = null;
   private lastError: string | null = null;
+  private readonly pollHealth: PollHealthTracker;
+  private readonly operationalErrors: OperationalErrorLog<"dispatch", ValidatorDispatchErrorCode>;
+  private discovery: ValidatorHandoffStatus["discovery"] = { outcome: "UNKNOWN", eligibleCount: null, at: null };
   /** Per-handoff in-process failure backoff so a persistent refusal (for example no qualified Verification Factory)
    * is not re-sent every tick. Cleared by restart; the server-side checks remain authoritative either way. */
   private readonly failures = new Map<string, { count: number; retryAt: number }>();
@@ -68,7 +88,10 @@ export class ValidatorHandoffDispatcher {
     private readonly pollIntervalMs = boundedInteger(process.env.VALIDATOR_HANDOFF_POLL_MS, 5_000, 300_000, 15_000),
     private readonly now: () => number = Date.now,
   ) {
-    this.idleGate = new IdlePollGate(this.pollIntervalMs, idleMaxMs(process.env.FACTORY_IDLE_POLL_MAX_MS));
+    const maxIdleMs = idleMaxMs(process.env.FACTORY_IDLE_POLL_MAX_MS);
+    this.idleGate = new IdlePollGate(this.pollIntervalMs, maxIdleMs);
+    this.pollHealth = new PollHealthTracker(pollStaleAfterMs(this.pollIntervalMs, maxIdleMs), this.now);
+    this.operationalErrors = new OperationalErrorLog(["dispatch"] as const, this.now);
   }
 
   start() {
@@ -96,6 +119,9 @@ export class ValidatorHandoffDispatcher {
       duplicateCount: this.duplicateCount,
       failedCount: this.failedCount,
       lastError: this.lastError,
+      poll: this.pollHealth.snapshot(),
+      discovery: { ...this.discovery },
+      operationalErrors: this.operationalErrors.snapshot(),
     };
   }
 
@@ -104,6 +130,7 @@ export class ValidatorHandoffDispatcher {
     if (!this.enabled || !this.scope || this.polling || this.stopped) return { dispatched: 0 };
     this.polling = true;
     this.lastPollAt = this.now();
+    this.pollHealth.started();
     let dispatched = 0;
     let listed = false;
     try {
@@ -113,14 +140,21 @@ export class ValidatorHandoffDispatcher {
         limit: MAX_PER_TICK,
       });
       listed = true;
-      const eligible: EligibleHandoff[] = Array.isArray(discovery?.eligible) ? discovery.eligible.slice(0, MAX_PER_TICK) : [];
+      const wellFormed = Array.isArray(discovery?.eligible) && discovery.eligible.every(validHandoff);
+      const eligible: EligibleHandoff[] = wellFormed ? discovery.eligible.slice(0, MAX_PER_TICK) : [];
       for (const handoff of eligible) {
         if (this.stopped) break;
         if (await this.dispatch(handoff)) dispatched += 1;
       }
       if (dispatched > 0) this.lastError = null;
+      this.discovery = wellFormed
+        ? { outcome: discovery.eligible.length > 0 ? "ELIGIBLE" : "EMPTY", eligibleCount: discovery.eligible.length, at: this.now() }
+        : { outcome: "MALFORMED", eligibleCount: null, at: this.now() };
+      if (wellFormed) this.pollHealth.succeeded();
+      else this.pollHealth.failed("DISCOVERY", "MALFORMED_RESPONSE");
     } catch (error) {
       this.lastError = safeError(error);
+      this.pollHealth.failed("DISCOVERY", classifyError(error));
       console.error(`[validator-handoff] Poll failed: ${this.lastError}`);
     } finally {
       // Work resets the cadence; an idle or failed poll backs off like the other workers.
@@ -160,6 +194,8 @@ export class ValidatorHandoffDispatcher {
       this.failures.set(key, { count, retryAt: now + Math.min(FAILURE_BACKOFF_MAX_MS, FAILURE_BACKOFF_BASE_MS * 2 ** (count - 1)) });
       this.failedCount += 1;
       this.lastError = message;
+      const classified = classifyError(error);
+      this.operationalErrors.record("dispatch", classified.code === "UNCLASSIFIED" ? "DISPATCH_REFUSED" : classified.code, handoff.workOrderId);
       console.error(`[validator-handoff] Dispatch of ${handoff.workOrderId} refused: ${message}`);
       return false;
     }

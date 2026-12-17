@@ -1,4 +1,5 @@
 import { IdlePollGate, idleMaxMs } from "./idlePollGate";
+import { OperationalErrorLog, PollHealthTracker, classifyError, pollStaleAfterMs, type ClassifiedError, type OperationalErrorRecord, type WorkerPollHealth } from "./workerPollHealth";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ConvexHttpClient } from "convex/browser";
@@ -56,6 +57,39 @@ export interface MissionPlanningWorkerStatus {
   failedCount: number;
   lastPollAt: number | null;
   lastError: string | null;
+  /** Communication freshness: whether the claim round trip completed and was well formed. */
+  poll: WorkerPollHealth;
+  /** Planning readiness, separate from communication: unknown after any failed claim. */
+  readiness: PlanningReadiness;
+  operationalErrors: { run: OperationalErrorRecord<ClassifiedError["code"]> | null };
+}
+
+/** The claim answer that means no run is waiting (convex/missionPlanning.ts). Any other refusal is a blocker. */
+const NO_CLAIMABLE_PLANNING_RUN = "NO_CLAIMABLE_PLANNING_RUN";
+
+export interface PlanningReadiness {
+  /** UNKNOWN until a well-formed claim answer; IDLE = nothing to plan; BLOCKED = a run exists but cannot be claimed. */
+  state: "UNKNOWN" | "IDLE" | "WORK_CLAIMED" | "BLOCKED";
+  /** Server blocker code when explicitly recognized, else UNRECOGNIZED_BLOCKER; never free text. */
+  blockerCode: string | null;
+  at: number | null;
+}
+
+/** Well-formed: claimed true with a run, or claimed false with a reason string. Anything else is malformed. */
+function classifyPlanningClaim(claim: unknown): { state: "IDLE" | "WORK_CLAIMED" | "BLOCKED"; blockerCode: string | null } | null {
+  if (!claim || typeof claim !== "object" || Array.isArray(claim)) return null;
+  const value = claim as { claimed?: unknown; run?: { _id?: unknown }; host?: { checkoutRoot?: unknown }; reason?: unknown };
+  if (value.claimed === true) {
+    if ("reason" in value || Array.isArray(value.run) || Array.isArray(value.host) ||
+        typeof value.run?._id !== "string" || !value.run._id.trim() ||
+        typeof value.host?.checkoutRoot !== "string" || !value.host.checkoutRoot.trim()) return null;
+    return { state: "WORK_CLAIMED", blockerCode: null };
+  }
+  if (value.claimed !== false || "run" in value || "host" in value ||
+      typeof value.reason !== "string" || !value.reason.trim()) return null;
+  if (value.reason === NO_CLAIMABLE_PLANNING_RUN) return { state: "IDLE", blockerCode: null };
+  const known = ["PLANNING_HOST_BINDING_STALE", "PLANNING_FACTORY_VERSION_STALE"];
+  return { state: "BLOCKED", blockerCode: known.includes(value.reason) ? value.reason : "UNRECOGNIZED_BLOCKER" };
 }
 
 export class MissionPlanningWorker {
@@ -68,6 +102,9 @@ export class MissionPlanningWorker {
   private failedCount = 0;
   private lastPollAt: number | null = null;
   private lastError: string | null = null;
+  private readonly pollHealth: PollHealthTracker;
+  private readonly operationalErrors = new OperationalErrorLog<"run", ClassifiedError["code"]>(["run"] as const);
+  private readiness: PlanningReadiness = { state: "UNKNOWN", blockerCode: null, at: null };
 
   constructor(
     private readonly client: ConvexHttpClient,
@@ -78,7 +115,9 @@ export class MissionPlanningWorker {
     private readonly pollIntervalMs = boundedInteger(process.env.MISSION_PLANNING_POLL_MS, 5_000, 300_000, 15_000),
     private readonly tryAcquireSharedSlot?: () => (() => void) | null,
   ) {
-    this.idleGate = new IdlePollGate(this.pollIntervalMs, idleMaxMs(process.env.FACTORY_IDLE_POLL_MAX_MS));
+    const maxIdleMs = idleMaxMs(process.env.FACTORY_IDLE_POLL_MAX_MS);
+    this.idleGate = new IdlePollGate(this.pollIntervalMs, maxIdleMs);
+    this.pollHealth = new PollHealthTracker(pollStaleAfterMs(this.pollIntervalMs, maxIdleMs));
   }
 
   start() {
@@ -108,6 +147,9 @@ export class MissionPlanningWorker {
       failedCount: this.failedCount,
       lastPollAt: this.lastPollAt,
       lastError: this.lastError,
+      poll: this.pollHealth.snapshot(),
+      readiness: { ...this.readiness },
+      operationalErrors: this.operationalErrors.snapshot(),
     };
   }
 
@@ -115,8 +157,11 @@ export class MissionPlanningWorker {
     if (!this.enabled || !this.scope || !this.identity || this.polling || this.stopped || this.active) return;
     this.polling = true;
     this.lastPollAt = Date.now();
+    this.pollHealth.started();
     const releaseSharedSlot = this.tryAcquireSharedSlot?.() ?? null;
     if (this.tryAcquireSharedSlot && !releaseSharedSlot) {
+      // No request was made: not a success, not a failure.
+      this.pollHealth.skipped("SHARED_SLOT_UNAVAILABLE");
       this.polling = false;
       return;
     }
@@ -132,13 +177,25 @@ export class MissionPlanningWorker {
         workerSessionId: this.identity.sessionId,
         leaseDurationMs: PLANNING_LEASE_MS,
       });
-      if (!claim?.claimed || !claim.run) return;
+      // A well-formed answer (work, idle or blocked) is a complete poll; readiness is reported separately.
+      // A malformed or absent answer is a failed poll, never a healthy idle. Only validated claims may start work.
+      const answer = classifyPlanningClaim(claim);
+      if (answer) {
+        this.pollHealth.succeeded();
+        this.readiness = { ...answer, at: Date.now() };
+      } else {
+        this.readiness = { state: "UNKNOWN", blockerCode: null, at: null };
+        this.pollHealth.failed("CLAIM", "MALFORMED_RESPONSE");
+        return;
+      }
+      if (answer.state !== "WORK_CLAIMED") return;
       hadWork = true;
       const controller = new AbortController();
       const task = this.execute(claim.run, claim.host, leaseId, controller)
         .catch((error) => {
           this.failedCount += 1;
           this.lastError = safeError(error);
+          this.operationalErrors.record("run", classifyError(error).code, claim.run._id);
           console.error(`[planning-worker] Run ${String(claim.run._id)} failed: ${this.lastError}`);
         })
         .finally(() => {
@@ -149,6 +206,8 @@ export class MissionPlanningWorker {
       slotTransferred = true;
     } catch (error) {
       this.lastError = safeError(error);
+      this.readiness = { state: "UNKNOWN", blockerCode: null, at: null };
+      this.pollHealth.failed("CLAIM", classifyError(error));
       console.error(`[planning-worker] Poll failed: ${this.lastError}`);
     } finally {
       if (!slotTransferred) releaseSharedSlot?.();
