@@ -2,7 +2,7 @@
  * Voice Synthesis Functions
  *
  * Convex actions for TTS synthesis and voice artifact management.
- * Uses ElevenLabs as the first TTS provider; audio stored in Convex file storage.
+ * Voice synthesis is currently disabled (ElevenLabs integration turned off, Dec 2026).
  */
 
 import { v } from "convex/values";
@@ -102,9 +102,17 @@ export const storeArtifact = mutation({
 // ============================================================================
 
 /**
- * Synthesize speech using ElevenLabs and store the result.
- * Requires ELEVENLABS_API_KEY environment variable.
+ * Voice synthesis is disabled.
+ *
+ * The ElevenLabs integration was turned off after its API key was exposed and
+ * revoked (Dec 2026). The action stays exported so existing clients get a clear
+ * refusal instead of a missing-function error, and it keeps the operator gate so
+ * the authorization ratchet still holds. It never reads a provider key or calls
+ * a provider. Re-enable only with a new key held in Convex env, never in source.
  */
+export const VOICE_SYNTHESIS_DISABLED_MESSAGE =
+  "Voice synthesis is disabled. The ElevenLabs integration has been turned off.";
+
 export const synthesize = action({
   args: {
     text: v.string(),
@@ -115,11 +123,9 @@ export const synthesize = action({
     stability: v.optional(v.number()),
     similarityBoost: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    // Authorization: this action spends the deployment's provider budget, and a
-    // Convex `action` export is callable by anyone holding the deployment URL —
-    // which ships to every browser as VITE_CONVEX_URL. Resolve a real operator
-    // before spending, and rate-limit on that server-derived identity.
+  handler: async (ctx): Promise<never> => {
+    // Authorization: a Convex `action` export is callable by anyone holding the
+    // deployment URL. Keep the operator gate even while disabled.
     const access = await ctx.runQuery(internal.companyContext.assertAuthenticated, {});
     const budget = await ctx.runMutation(internal.companyContext.consumeProviderBudget, {
       operation: "voice.synthesize",
@@ -127,65 +133,6 @@ export const synthesize = action({
     });
     if (!budget.allowed) throw new Error(budget.message);
 
-    const apiKey = process.env.ELEVENLABS_API_KEY;
-    if (!apiKey) {
-      throw new Error("ELEVENLABS_API_KEY environment variable is required for voice synthesis");
-    }
-
-    const voiceId = args.voiceId ?? "21m00Tcm4TlvDq8ikWAM"; // Rachel default
-    const modelId = args.modelId ?? "eleven_multilingual_v2";
-
-    // Call ElevenLabs API
-    const response = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
-      {
-        method: "POST",
-        headers: {
-          "xi-api-key": apiKey,
-          "Content-Type": "application/json",
-          Accept: "audio/mpeg",
-        },
-        body: JSON.stringify({
-          text: args.text,
-          model_id: modelId,
-          voice_settings: {
-            stability: args.stability ?? 0.5,
-            similarity_boost: args.similarityBoost ?? 0.75,
-            style: 0,
-            use_speaker_boost: true,
-          },
-        }),
-      }
-    );
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      throw new Error(`ElevenLabs API error (${response.status}): ${errorBody}`);
-    }
-
-    // Store audio in Convex file storage
-    const audioBlob = await response.blob();
-    const storageId = await ctx.storage.store(audioBlob);
-
-    // Create artifact record
-    const artifactId = await ctx.runMutation(
-      // @ts-expect-error -- internal reference
-      "voice:storeArtifact",
-      {
-        agentId: args.agentId,
-        projectId: args.projectId,
-        text: args.text,
-        transcript: args.text,
-        audioStorageId: storageId,
-        provider: "ELEVENLABS" as const,
-        voiceId,
-      }
-    );
-
-    return {
-      artifactId,
-      storageId,
-      characterCount: args.text.length,
-    };
+    throw new Error(VOICE_SYNTHESIS_DISABLED_MESSAGE);
   },
 });
