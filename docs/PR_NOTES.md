@@ -119,7 +119,7 @@ None. All changes are additive. Existing tables, queries, mutations, and UI comp
 
 | Variable | Required For | Default |
 |---|---|---|
-| `ELEVENLABS_API_KEY` | Voice synthesis | None (voice features disabled without it) |
+| `ELEVENLABS_API_KEY` | Retired: voice synthesis is disabled; do not set | None |
 | `TELEGRAM_BOT_TOKEN` | Telegram telegraph bridge | None (internal telegraph still works) |
 | `TELEGRAM_CHAT_ID` | Telegram telegraph bridge | None |
 

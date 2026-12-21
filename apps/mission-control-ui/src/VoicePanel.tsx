@@ -11,6 +11,10 @@ import { StatusBadge } from "./components/factory/badges";
 import { MetricBlock } from "./components/factory/MetricBlock";
 import { Mic, Volume2, Bot, Waves, Loader2 } from "lucide-react";
 
+// ElevenLabs voice synthesis is disabled (key revoked Dec 2026). The backend
+// action refuses every call; the UI says so instead of offering a dead button.
+const VOICE_SYNTHESIS_ENABLED = false;
+
 export function VoicePanel({ projectId }: { projectId: Id<"projects"> | null }) {
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [text, setText] = useState("");
@@ -31,7 +35,7 @@ export function VoicePanel({ projectId }: { projectId: Id<"projects"> | null }) 
   const totalDuration = artifactList.reduce((sum: number, item: any) => sum + (item.durationMs ?? 0), 0);
 
   const handleSynthesize = async () => {
-    if (!text.trim()) return;
+    if (!VOICE_SYNTHESIS_ENABLED || !text.trim()) return;
     setError(null);
     setSynthesizing(true);
     try {
@@ -152,6 +156,12 @@ export function VoicePanel({ projectId }: { projectId: Id<"projects"> | null }) 
                   />
                 </div>
 
+                {!VOICE_SYNTHESIS_ENABLED && (
+                  <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[13.5px] text-ink-secondary">
+                    Voice synthesis is turned off. The ElevenLabs integration has been disabled.
+                  </div>
+                )}
+
                 {error && (
                   <div className="rounded-lg bg-err-soft px-3 py-2 text-[13.5px] text-err">
                     {error}
@@ -162,7 +172,7 @@ export function VoicePanel({ projectId }: { projectId: Id<"projects"> | null }) 
                   <Button
                     variant="default"
                     onClick={handleSynthesize}
-                    disabled={synthesizing || !text.trim()}
+                    disabled={!VOICE_SYNTHESIS_ENABLED || synthesizing || !text.trim()}
                     className="min-w-[148px]"
                   >
                     {synthesizing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Volume2 className="h-4 w-4" />}
