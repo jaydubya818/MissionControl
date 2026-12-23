@@ -37,7 +37,7 @@ The planning executor advertises no submission, approval, dispatch, execution, v
 - `pnpm run qualify:factory` — PASS across all 16 canonical stages, including full tests, lint, build, security, runtime contract, smoke, and whitespace integrity.
 - Browser qualification — GitHub App and 16/16 Factory readiness, live exact-SHA research/generation, candidate review, draft adoption, submission, approval, WorkOrder release/approvals, refresh durability, and fail-closed dispatch were operated or observed in the real UI.
 
-Detailed evidence: [live planning proof](docs/testing/evidence/governed-planning-agent-v1/live-planning-proof.md), [revision chain](docs/testing/evidence/governed-planning-agent-v1/revision-chain.md), [UI operation log](docs/testing/evidence/governed-planning-agent-v1/07-ui-operation-log.md), and [go/no-go record](docs/testing/evidence/governed-planning-agent-v1/go-no-go.md).
+Detailed evidence: [live planning proof](live-planning-proof.md), [revision chain](revision-chain.md), [UI operation log](07-ui-operation-log.md), and [go/no-go record](go-no-go.md).
 
 ## Current verdict and limitation
 
