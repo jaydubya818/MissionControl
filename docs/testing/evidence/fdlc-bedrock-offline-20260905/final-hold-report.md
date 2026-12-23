@@ -69,7 +69,7 @@ Proposed ceilings remain **$2 per WO ($1 producer + $1 verifier), $20 cohort**, 
 
 Current main lineage is v39 (`9a80cf3…`) → v40 (`3ae9d86…`, Execution Profiles) → v41 (`6611a03…`, governed MCP), retained by `0d1a090…`. The separate readiness branch `f82fe1d…` also consumed v40; its history remains intact. Current main was merged into `codex/fdlc-docker-closure` without downgrading or removing its Phase 2/3 architecture.
 
-[The prior public change plan](fdlc-docker-closure-contract-plan.md) enumerated all seven additions before implementation. Current source is v42: readiness plus four liability APIs and two service actions. Default guard and explicit current-main guard agree. The Phase 3 historical baseline remains scoped only to its child gate; fresh evidence records the actual current contract separately from historical v41. Previous forced-f82 evidence remains explicitly historical.
+[The prior public change plan](../../../software-factory/fdlc-docker-closure-contract-plan.md) enumerated all seven additions before implementation. Current source is v42: readiness plus four liability APIs and two service actions. Default guard and explicit current-main guard agree. The Phase 3 historical baseline remains scoped only to its child gate; fresh evidence records the actual current contract separately from historical v41. Previous forced-f82 evidence remains explicitly historical.
 
 Authoritative Convex codegen generated the API diff. Its analysis/upload log is retained; this invocation does not finalize a deployment. The configured local runtime was observed at v41 afterward; no v42 admission is claimed. Source hashes, generated diff, image inspection and command logs are preserved in the closure evidence. The merge is still in progress and uncommitted. Recovery stash `6a4c12fae135e2a7ed10ec3c2a41c9de236d80ce` remains retained.
 
@@ -236,13 +236,13 @@ AWS credentials were read or used in this continuation.
   rejection, unknown holds and overrun freeze. Pure cohort allocation checks cover
   ten $2 ceilings with separate $1 producer/$1 verifier limits. No real allocation
   or reservation is issued; fixture transaction storage is not live Convex proof.
-- Account-scoped [IAM specification](fdlc-bedrock-iam-specification.md), including
+- Account-scoped [IAM specification](../../../software-factory/fdlc-bedrock-iam-specification.md), including
   separate inspection/hold and later-invocation policies; nothing applied.
 - Updated prerequisite checker and plan-only resumption command consume explicit
   future values without discovering credentials or invoking AWS.
 
-See [offline adapter contract](fdlc-bedrock-offline-contract.md) for supported
-scope and [implementation plan](fdlc-bedrock-offline-implementation-plan.md).
+See [offline adapter contract](../../../software-factory/fdlc-bedrock-offline-contract.md) for supported
+scope and [implementation plan](../../../software-factory/fdlc-bedrock-offline-implementation-plan.md).
 The actual Docker path still denies inference. Live transport/credential binding,
 account-specific no-bypass behavior, exact provider price/bounds, complete producing
 profile and independent verifier evidence remain unqualified. Offline transport
@@ -260,7 +260,7 @@ Final affected and System results are recorded in the evidence summary.
 `aa8c12b1d4907589b71cef3cb421ef2a2c380676`, which already uses v42. The default
 runtime contract guard fails for two missing upstream public APIs and the shared
 version. The guard passes only against the preserved v41 baseline `0d1a090…`.
-See [contract drift record](fdlc-bedrock-contract-drift-record.md). No default-guard
+See [contract drift record](../../../software-factory/fdlc-bedrock-contract-drift-record.md). No default-guard
 bypass, fabricated version-only fix, or merge was performed. Accordingly, AWS
 identity is not represented as the sole full execution-path qualification blocker.
 
@@ -298,7 +298,7 @@ baseline**, including full repository tests, lint, build and startup smoke. Curr
 main default contract guard: **FAIL — upstream reconciliation required**. Neither
 baseline-specific success nor fixture completeness is current-main readiness.
 
-[Verification summary](../testing/evidence/fdlc-bedrock-offline-20260905/verification-summary.json)
+[Verification summary](verification-summary.json)
 and [reviewed System gates](../testing/evidence/fdlc-bedrock-offline-system-reviewed-20260905/automated-checks.json)
 retain exact results and limits. The first System test-annotation failure and
 Docker socket-denial run remain historical evidence. Source checksum manifest
